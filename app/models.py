@@ -109,6 +109,7 @@ class Track:
     quality_flags: set[str] = field(default_factory=set)
     privilege: int = 0
     collect_time: int = 0
+    fileid: int = 0
     source_tag: str = ""  # e.g., playlist name / album name
 
     @property

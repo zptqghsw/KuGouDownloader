@@ -815,6 +815,8 @@ class KuGouApiClient:
         duration = _normalize_duration_sec(audio_info.get("duration") or item.get("timelen") or item.get("duration") or 0)
         publish_date = clean_text(item.get("publish_date") or album_info.get("publish_date") or "")
 
+        fileid = _to_int(item.get("fileid") or item.get("file_id") or base.get("fileid"), 0)
+
         return Track(
             hash=song_hash,
             title=title,
@@ -831,6 +833,7 @@ class KuGouApiClient:
             quality_flags=q_flags,
             privilege=_to_int(item.get("privilege"), 0),
             collect_time=_to_int(item.get("collecttime") or item.get("addtime") or item.get("add_time"), 0),
+            fileid=fileid,
             source_tag=source_tag,
         )
 
@@ -965,6 +968,125 @@ class KuGouApiClient:
         if any(t.collect_time > 0 for t in all_tracks):
             all_tracks.sort(key=lambda t: t.collect_time, reverse=True)
         return all_tracks
+
+    @staticmethod
+    def _clean_playlist_track_field(text: str) -> str:
+        # /playlist/tracks/add splits entries on "," and fields on "|" without escaping.
+        return clean_text(text).replace(",", "，").replace("|", "｜")
+
+    def add_tracks_to_playlist(
+        self,
+        listid: str,
+        tracks: List[Track],
+        chunk_size: int = 50,
+    ) -> Tuple[int, List[str]]:
+        """Batch add tracks to a user playlist via /playlist/tracks/add.
+
+        Returns (succeeded_count, error_messages).
+        """
+        if not self.store.config.is_logged_in:
+            raise ApiError("请先扫码登录酷狗账号")
+        target_listid = str(listid or "").strip()
+        if not target_listid:
+            raise ApiError("缺少目标歌单 listid")
+        if not tracks:
+            return 0, []
+
+        succeeded = 0
+        errors: List[str] = []
+        step = max(1, int(chunk_size))
+        for i in range(0, len(tracks), step):
+            batch = tracks[i : i + step]
+            entries: List[str] = []
+            for tr in batch:
+                if not tr.hash:
+                    continue
+                display_name = f"{tr.artist} - {tr.title}" if tr.artist else tr.title
+                safe_name = self._clean_playlist_track_field(display_name) or "未知歌曲"
+                entries.append(f"{safe_name}|{tr.hash}|{int(tr.album_id or 0)}|{int(tr.album_audio_id or 0)}")
+            if not entries:
+                continue
+            try:
+                resp = self.request(
+                    "/playlist/tracks/add",
+                    method="POST",
+                    json_body={"listid": target_listid, "data": ",".join(entries)},
+                    no_cache=True,
+                    timeout=25,
+                )
+                err_code_raw = resp.get("error_code")
+                if err_code_raw is None:
+                    err_code_raw = resp.get("errcode")
+                err_code = _to_int(err_code_raw, 0)
+                status = resp.get("status")
+                if status == 0 or err_code != 0:
+                    msg = str(
+                        resp.get("error_msg")
+                        or resp.get("errmsg")
+                        or resp.get("error")
+                        or f"status={status}, err={err_code}"
+                    )
+                    errors.append(f"第 {i // step + 1} 批添加失败: {msg}")
+                else:
+                    succeeded += len(entries)
+            except AuthExpiredError:
+                raise
+            except ApiError as exc:
+                errors.append(f"第 {i // step + 1} 批添加失败: {exc}")
+        return succeeded, errors
+
+    def remove_tracks_from_playlist(
+        self,
+        listid: str,
+        fileids: List[int],
+        chunk_size: int = 50,
+    ) -> Tuple[int, List[str]]:
+        """Batch remove tracks from a user playlist via /playlist/tracks/del.
+
+        Returns (succeeded_count, error_messages).
+        """
+        if not self.store.config.is_logged_in:
+            raise ApiError("请先扫码登录酷狗账号")
+        target_listid = str(listid or "").strip()
+        if not target_listid:
+            raise ApiError("缺少目标歌单 listid")
+        valid_ids = [int(fid) for fid in fileids if int(fid) > 0]
+        if not valid_ids:
+            return 0, []
+
+        succeeded = 0
+        errors: List[str] = []
+        step = max(1, int(chunk_size))
+        for i in range(0, len(valid_ids), step):
+            batch = valid_ids[i : i + step]
+            try:
+                resp = self.request(
+                    "/playlist/tracks/del",
+                    method="POST",
+                    json_body={"listid": target_listid, "fileids": ",".join(str(x) for x in batch)},
+                    no_cache=True,
+                    timeout=25,
+                )
+                err_code_raw = resp.get("error_code")
+                if err_code_raw is None:
+                    err_code_raw = resp.get("errcode")
+                err_code = _to_int(err_code_raw, 0)
+                status = resp.get("status")
+                if status == 0 or err_code != 0:
+                    msg = str(
+                        resp.get("error_msg")
+                        or resp.get("errmsg")
+                        or resp.get("error")
+                        or f"status={status}, err={err_code}"
+                    )
+                    errors.append(f"第 {i // step + 1} 批移除失败: {msg}")
+                else:
+                    succeeded += len(batch)
+            except AuthExpiredError:
+                raise
+            except ApiError as exc:
+                errors.append(f"第 {i // step + 1} 批移除失败: {exc}")
+        return succeeded, errors
 
     # ------------------------------------------------------------------
     # Search (Songs & Albums)
