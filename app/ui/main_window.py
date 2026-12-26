@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import Qt, QThreadPool, QUrl, Signal
 from PySide6.QtGui import QBrush, QColor, QDesktopServices, QPainter, QPainterPath, QPixmap
@@ -43,10 +43,149 @@ from app import __app_name__, __version__
 from app.api_client import KuGouApiClient
 from app.config_store import ConfigStore
 from app.downloader import DownloadManager
-from app.models import Album, DownloadTask, Playlist, QUALITY_LABELS, QUALITY_OPTIONS, Track
+from app.models import (
+    Album,
+    DownloadTask,
+    Playlist,
+    QUALITY_FALLBACK_ORDER,
+    QUALITY_LABELS,
+    QUALITY_OPTIONS,
+    Track,
+    VIPER_QUALITIES,
+)
 from app.ui.qr_dialog import QRLoginDialog
 from app.ui.settings_dialog import SettingsPage
 from app.ui.workers import FunctionWorker
+
+
+QUALITY_BADGE_LABELS: Dict[str, str] = {
+    "viper_tape": "臻品母带",
+    "viper_atmos": "臻品全景声",
+    "viper_clear": "臻品音质",
+    "high": "Hi-Res",
+    "flac": "SQ",
+    "320": "HQ",
+    "128": "标准",
+}
+
+
+def split_track_artists(artist: str) -> List[str]:
+    """Split KuGou multi-singer names joined by '、' into trimmed unique tokens."""
+    if not artist:
+        return []
+    parts = [p.strip() for p in artist.split("、") if p.strip()]
+    return parts or [artist.strip()]
+
+
+def collect_artist_counts(tracks: List[Track]) -> List[tuple[str, int]]:
+    """Return (artist, track_count) sorted by count desc then name asc."""
+    counts: Dict[str, int] = {}
+    for tr in tracks:
+        for name in dict.fromkeys(split_track_artists(tr.artist)):
+            counts[name] = counts.get(name, 0) + 1
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0].lower()))
+
+
+def collect_quality_counts(tracks: List[Track]) -> List[tuple[str, int]]:
+    """Return (quality_key, track_count) ordered by QUALITY_FALLBACK_ORDER."""
+    counts: Dict[str, int] = {}
+    for tr in tracks:
+        mq = tr.max_quality
+        counts[mq] = counts.get(mq, 0) + 1
+    result: List[tuple[str, int]] = []
+    for q in QUALITY_FALLBACK_ORDER:
+        cnt = counts.get(q, 0)
+        if q in VIPER_QUALITIES and cnt == 0:
+            continue
+        result.append((q, cnt))
+    return result
+
+
+def matches_track_filters(
+    track: Track,
+    keyword: str = "",
+    artist: str = "",
+    quality: str = "",
+) -> bool:
+    """Return True if a track matches all active keyword, artist, and quality filters."""
+    kw = (keyword or "").strip().lower()
+    if kw:
+        if kw not in track.title.lower() and kw not in track.artist.lower() and kw not in track.album.lower():
+            return False
+    art = (artist or "").strip()
+    if art and art != "all":
+        art_lower = art.lower()
+        tokens = [t.lower() for t in split_track_artists(track.artist)]
+        if art_lower not in tokens and track.artist.strip().lower() != art_lower:
+            return False
+    q = (quality or "").strip()
+    if q and q != "all":
+        if track.max_quality != q:
+            return False
+    return True
+
+
+def plan_favorite_add(
+    target_tracks: List[Track],
+    fav_tracks: List[Track],
+) -> Tuple[List[Track], int]:
+    """Return (tracks_to_add, already_liked_count), deduplicated by lowercase hash."""
+    existing_hashes = {t.hash.lower() for t in fav_tracks if t.hash}
+    seen: set[str] = set()
+    to_add: List[Track] = []
+    already_liked = 0
+    for tr in target_tracks:
+        h = (tr.hash or "").lower()
+        if not h or h in seen:
+            continue
+        seen.add(h)
+        if h in existing_hashes:
+            already_liked += 1
+        else:
+            to_add.append(tr)
+    return to_add, already_liked
+
+
+def plan_favorite_remove(
+    target_tracks: List[Track],
+    fav_tracks: List[Track],
+) -> Tuple[List[int], int, int]:
+    """Return (fileids_to_remove, not_in_fav_count, missing_fileid_count).
+
+    Matches target tracks against '我喜欢' tracks by lowercase hash so unliking works
+    even when browsing another playlist whose entries carry different fileids.
+    """
+    fav_by_hash: Dict[str, List[Track]] = {}
+    for ft in fav_tracks:
+        h = (ft.hash or "").lower()
+        if h:
+            fav_by_hash.setdefault(h, []).append(ft)
+
+    seen_hashes: set[str] = set()
+    seen_fileids: set[int] = set()
+    fileids: List[int] = []
+    not_in_fav = 0
+    missing_fileid = 0
+
+    for tr in target_tracks:
+        h = (tr.hash or "").lower()
+        if not h or h in seen_hashes:
+            continue
+        seen_hashes.add(h)
+        matches = fav_by_hash.get(h)
+        if not matches:
+            not_in_fav += 1
+            continue
+        found_valid = False
+        for m in matches:
+            if m.fileid > 0:
+                found_valid = True
+                if m.fileid not in seen_fileids:
+                    seen_fileids.add(m.fileid)
+                    fileids.append(m.fileid)
+        if not found_valid:
+            missing_fileid += 1
+    return fileids, not_in_fav, missing_fileid
 
 
 def _make_round_pixmap(pix: QPixmap, size: int) -> QPixmap:
@@ -91,6 +230,7 @@ class TrackTablePanel(QWidget):
     """Reusable table of Track items with checkboxes, filtering, streaming append, and full-list selection."""
 
     download_requested = Signal(list)  # List[Track]
+    selection_changed = Signal()
 
     def __init__(self, show_track_no: bool = False, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -100,6 +240,8 @@ class TrackTablePanel(QWidget):
         self._checked_indices: set[int] = set()
         self._auto_check_new: bool = False
         self._filter_keyword: str = ""
+        self._filter_artist: str = "all"
+        self._filter_quality: str = "all"
         self._updating = False
 
         layout = QVBoxLayout(self)
@@ -144,7 +286,7 @@ class TrackTablePanel(QWidget):
         self.table.setHorizontalHeaderLabels(headers)
         q_hdr = self.table.horizontalHeaderItem(4)
         if q_hdr is not None:
-            q_hdr.setToolTip("歌曲在酷狗上的最高可用音质；实际下载音质以顶部下拉框所选为准（不可用时自动降级）")
+            q_hdr.setToolTip("歌曲在酷狗上的最高可用音质；若低于所选音质则自动按歌曲最高音质下载，否则按所选音质下载")
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
@@ -171,6 +313,8 @@ class TrackTablePanel(QWidget):
         self._all_tracks = list(tracks)
         self._auto_check_new = default_checked
         self._filter_keyword = ""
+        self._filter_artist = "all"
+        self._filter_quality = "all"
         self._render_tracks(self._all_tracks, default_checked=default_checked)
 
     def append_tracks(self, new_tracks: List[Track]) -> None:
@@ -178,11 +322,11 @@ class TrackTablePanel(QWidget):
         if not new_tracks:
             return
         self._all_tracks.extend(new_tracks)
-        kw = self._filter_keyword
-        if kw:
+        if self.is_filtered:
             matched = [
-                t for t in new_tracks
-                if kw in t.title.lower() or kw in t.artist.lower() or kw in t.album.lower()
+                t
+                for t in new_tracks
+                if matches_track_filters(t, self._filter_keyword, self._filter_artist, self._filter_quality)
             ]
         else:
             matched = list(new_tracks)
@@ -196,15 +340,33 @@ class TrackTablePanel(QWidget):
         self._append_rows_to_table(start, len(self._visible_tracks))
         self._update_sel_label()
 
-    def filter_tracks(self, keyword: str) -> None:
-        kw = keyword.strip().lower()
-        self._filter_keyword = kw
-        if not kw:
+    @property
+    def is_filtered(self) -> bool:
+        return bool(
+            self._filter_keyword
+            or (self._filter_artist and self._filter_artist != "all")
+            or (self._filter_quality and self._filter_quality != "all")
+        )
+
+    @property
+    def visible_count(self) -> int:
+        return len(self._visible_tracks)
+
+    @property
+    def total_count(self) -> int:
+        return len(self._all_tracks)
+
+    def filter_tracks(self, keyword: str = "", artist: str = "all", quality: str = "all") -> None:
+        self._filter_keyword = (keyword or "").strip().lower()
+        self._filter_artist = (artist or "all").strip() or "all"
+        self._filter_quality = (quality or "all").strip() or "all"
+        if not self.is_filtered:
             self._render_tracks(self._all_tracks, default_checked=self._auto_check_new)
             return
         filtered = [
-            t for t in self._all_tracks
-            if kw in t.title.lower() or kw in t.artist.lower() or kw in t.album.lower()
+            t
+            for t in self._all_tracks
+            if matches_track_filters(t, self._filter_keyword, self._filter_artist, self._filter_quality)
         ]
         self._render_tracks(filtered, default_checked=self._auto_check_new)
 
@@ -251,7 +413,9 @@ class TrackTablePanel(QWidget):
                 badge = tr.max_quality_badge
                 q_item = QTableWidgetItem(badge)
                 q_item.setTextAlignment(Qt.AlignCenter)
-                if badge == "Hi-Res":
+                if badge in ("臻品母带", "臻品全景声", "臻品音质"):
+                    q_item.setForeground(QColor("#7C3AED"))
+                elif badge == "Hi-Res":
                     q_item.setForeground(QColor("#B45309"))
                 elif badge == "SQ":
                     q_item.setForeground(QColor("#0066FF"))
@@ -337,12 +501,21 @@ class TrackTablePanel(QWidget):
             if 0 <= i < len(self._visible_tracks)
         ]
 
+    def get_visible_tracks(self) -> List[Track]:
+        return list(self._visible_tracks)
+
+    def get_target_tracks(self) -> List[Track]:
+        """Return checked tracks if any are selected, otherwise all visible (filtered) tracks."""
+        selected = self.get_selected_tracks()
+        return selected if selected else list(self._visible_tracks)
+
     def _update_sel_label(self) -> None:
         sel = len(self._checked_indices)
         tot = len(self._visible_tracks)
         self.sel_label.setText(f"已选 {sel} / {tot} 首")
         self.download_sel_btn.setEnabled(sel > 0)
         self.download_all_btn.setEnabled(tot > 0)
+        self.selection_changed.emit()
 
     def _emit_selected(self) -> None:
         tracks = self.get_selected_tracks()
@@ -400,6 +573,7 @@ class MainWindow(QMainWindow):
         self._albums: List[Album] = []
         self._current_album: Optional[Album] = None
         self._task_rows: Dict[str, int] = {}
+        self._fav_op_busy = False
 
         self._build_ui()
         self._sync_quick_bar()
@@ -596,6 +770,7 @@ class MainWindow(QMainWindow):
         q_lbl.setObjectName("mutedLabel")
         self.quick_quality = QComboBox()
         self.quick_quality.setMinimumWidth(165)
+        self.quick_quality.setToolTip("若歌曲最高音质低于所选音质，自动按歌曲最高音质下载；否则按所选音质下载")
         for key, label in QUALITY_OPTIONS:
             self.quick_quality.addItem(label, key)
         self.quick_quality.currentIndexChanged.connect(self._on_quick_quality_changed)
@@ -674,18 +849,62 @@ class MainWindow(QMainWindow):
         right_layout.setSpacing(8)
 
         info_row = QHBoxLayout()
+        info_row.setSpacing(8)
         self.pl_name_lbl = QLabel("请从左侧选择歌单")
         self.pl_name_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #111827;")
-        self.pl_filter_edit = QLineEdit()
-        self.pl_filter_edit.setPlaceholderText("筛选当前歌单内的歌名 / 歌手 / 专辑...")
-        self.pl_filter_edit.setMaximumWidth(280)
+        self.pl_filter_count_lbl = QLabel("")
+        self.pl_filter_count_lbl.setObjectName("mutedLabel")
+        self.pl_filter_count_lbl.setVisible(False)
+        self.pl_fav_add_btn = QPushButton("批量喜欢")
+        self.pl_fav_add_btn.setEnabled(False)
+        self.pl_fav_add_btn.setToolTip("批量添加到「我喜欢」（有勾选时操作所选歌曲，否则操作当前筛选结果）")
+        self.pl_fav_add_btn.clicked.connect(lambda: self._on_playlist_favorite_clicked(add=True))
+        self.pl_fav_del_btn = QPushButton("取消喜欢")
+        self.pl_fav_del_btn.setObjectName("dangerBtn")
+        self.pl_fav_del_btn.setEnabled(False)
+        self.pl_fav_del_btn.setToolTip("批量从「我喜欢」移除（有勾选时操作所选歌曲，否则操作当前筛选结果）")
+        self.pl_fav_del_btn.clicked.connect(lambda: self._on_playlist_favorite_clicked(add=False))
         info_row.addWidget(self.pl_name_lbl, 1)
-        info_row.addWidget(self.pl_filter_edit)
+        info_row.addWidget(self.pl_filter_count_lbl)
+        info_row.addWidget(self.pl_fav_add_btn)
+        info_row.addWidget(self.pl_fav_del_btn)
         right_layout.addLayout(info_row)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        self.pl_filter_edit = QLineEdit()
+        self.pl_filter_edit.setPlaceholderText("筛选歌名 / 歌手 / 专辑...")
+        self.pl_filter_edit.setClearButtonEnabled(True)
+        self.pl_filter_edit.textChanged.connect(self._apply_playlist_filters)
+
+        self.pl_artist_combo = QComboBox()
+        self.pl_artist_combo.setMinimumWidth(140)
+        self.pl_artist_combo.setMaximumWidth(210)
+        self.pl_artist_combo.setMaxVisibleItems(20)
+        self.pl_artist_combo.addItem("全部歌手", "all")
+        self.pl_artist_combo.setToolTip("按歌手筛选当前歌单")
+        self.pl_artist_combo.currentIndexChanged.connect(self._apply_playlist_filters)
+
+        self.pl_quality_combo = QComboBox()
+        self.pl_quality_combo.setMinimumWidth(115)
+        self.pl_quality_combo.setMaximumWidth(155)
+        self.pl_quality_combo.addItem("全部音质", "all")
+        self.pl_quality_combo.setToolTip("按歌曲最高音质筛选当前歌单")
+        self.pl_quality_combo.currentIndexChanged.connect(self._apply_playlist_filters)
+
+        self.pl_reset_filter_btn = QPushButton("重置筛选")
+        self.pl_reset_filter_btn.setEnabled(False)
+        self.pl_reset_filter_btn.clicked.connect(self._reset_playlist_filters)
+
+        filter_row.addWidget(self.pl_filter_edit, 1)
+        filter_row.addWidget(self.pl_artist_combo)
+        filter_row.addWidget(self.pl_quality_combo)
+        filter_row.addWidget(self.pl_reset_filter_btn)
+        right_layout.addLayout(filter_row)
 
         self.pl_track_panel = TrackTablePanel(show_track_no=False)
         self.pl_track_panel.download_requested.connect(self._enqueue_playlist_tracks)
-        self.pl_filter_edit.textChanged.connect(self.pl_track_panel.filter_tracks)
+        self.pl_track_panel.selection_changed.connect(self._update_pl_favorite_buttons)
         right_layout.addWidget(self.pl_track_panel, 1)
 
         splitter.addWidget(right_card)
@@ -1175,8 +1394,12 @@ class MainWindow(QMainWindow):
         self.api.logout()
         self._playlists.clear()
         self.playlist_list.clear()
+        self._refresh_playlist_filter_options([], reset_selection=True)
+        self.pl_filter_edit.clear()
         self.pl_track_panel.set_tracks([])
+        self.pl_filter_count_lbl.setVisible(False)
         self.pl_name_lbl.setText("请先扫码登录酷狗账号")
+        self._update_pl_favorite_buttons()
         self._update_account_card()
         self.settings_page.load_from_config()
         self._append_log("已退出登录并清除本地账号凭证")
@@ -1199,12 +1422,26 @@ class MainWindow(QMainWindow):
             on_finished=lambda: self.pl_refresh_btn.setEnabled(True),
         )
 
+    @staticmethod
+    def _format_playlist_item_text(pl: Playlist) -> str:
+        tag = "♥ " if pl.is_default else ("自建 · " if pl.is_created else "收藏 · ")
+        return f"{tag}{pl.name}\n   {pl.count} 首"
+
+    def _update_playlist_item_count(self, pl: Playlist, new_count: int) -> None:
+        pl.count = max(0, int(new_count))
+        for idx, item_pl in enumerate(self._playlists):
+            if item_pl is pl or (pl.listid and item_pl.listid == pl.listid):
+                item_pl.count = pl.count
+                list_item = self.playlist_list.item(idx)
+                if list_item is not None:
+                    list_item.setText(self._format_playlist_item_text(item_pl))
+                break
+
     def _on_playlists_loaded(self, playlists: object) -> None:
         self._playlists = list(playlists)  # type: ignore[arg-type]
         self.playlist_list.clear()
         for pl in self._playlists:
-            tag = "♥ " if pl.is_default else ("自建 · " if pl.is_created else "收藏 · ")
-            item = QListWidgetItem(f"{tag}{pl.name}\n   {pl.count} 首")
+            item = QListWidgetItem(self._format_playlist_item_text(pl))
             self.playlist_list.addItem(item)
         self.pl_hint_lbl.setText(f"共获取到 {len(self._playlists)} 个歌单")
         if self._playlists:
@@ -1217,17 +1454,25 @@ class MainWindow(QMainWindow):
         self._current_playlist = pl
         self._pl_load_gen += 1
         gen = self._pl_load_gen
+        self.pl_filter_edit.blockSignals(True)
         self.pl_filter_edit.clear()
+        self.pl_filter_edit.blockSignals(False)
+        self._refresh_playlist_filter_options([], reset_selection=True)
+        self.pl_filter_count_lbl.setVisible(False)
+        self.pl_reset_filter_btn.setEnabled(False)
 
         cache_key = pl.global_collection_id or pl.listid
         cached = self._playlist_cache.get(cache_key)
         if cached is not None:
             self.pl_name_lbl.setText(f"{pl.name}（共 {len(cached)} 首）")
+            self._refresh_playlist_filter_options(cached, reset_selection=True)
             self.pl_track_panel.set_tracks(cached, default_checked=False)
+            self._update_pl_favorite_buttons()
             return
 
         self.pl_name_lbl.setText(f"{pl.name}（加载中...）")
         self.pl_track_panel.set_tracks([])
+        self._update_pl_favorite_buttons()
 
         self._run_bg(
             self.api.get_playlist_tracks,
@@ -1243,13 +1488,250 @@ class MainWindow(QMainWindow):
         cache_key = pl.global_collection_id or pl.listid
         self._playlist_cache[cache_key] = tr_list
         self.pl_name_lbl.setText(f"{pl.name}（共 {len(tr_list)} 首）")
+        self._refresh_playlist_filter_options(tr_list, reset_selection=True)
         self.pl_track_panel.set_tracks(tr_list, default_checked=False)
+        self._update_pl_favorite_buttons()
 
     def _on_playlist_load_error(self, pl: Playlist, gen: int, err: str) -> None:
         if gen != self._pl_load_gen or self._current_playlist is not pl:
             return
         self.pl_name_lbl.setText(f"{pl.name}（加载失败）")
         self._append_log(f"加载歌单 [{pl.name}] 失败: {err}")
+
+    def _refresh_playlist_filter_options(self, tracks: List[Track], reset_selection: bool = False) -> None:
+        prev_artist = "all" if reset_selection else str(self.pl_artist_combo.currentData() or "all")
+        prev_quality = "all" if reset_selection else str(self.pl_quality_combo.currentData() or "all")
+
+        self.pl_artist_combo.blockSignals(True)
+        self.pl_artist_combo.clear()
+        self.pl_artist_combo.addItem("全部歌手", "all")
+        for artist_name, cnt in collect_artist_counts(tracks):
+            self.pl_artist_combo.addItem(f"{artist_name} ({cnt})", artist_name)
+        art_idx = self.pl_artist_combo.findData(prev_artist)
+        self.pl_artist_combo.setCurrentIndex(art_idx if art_idx >= 0 else 0)
+        self.pl_artist_combo.blockSignals(False)
+
+        self.pl_quality_combo.blockSignals(True)
+        self.pl_quality_combo.clear()
+        self.pl_quality_combo.addItem("全部音质", "all")
+        for q_key, cnt in collect_quality_counts(tracks):
+            label = QUALITY_BADGE_LABELS.get(q_key, q_key)
+            self.pl_quality_combo.addItem(f"{label} ({cnt})", q_key)
+        q_idx = self.pl_quality_combo.findData(prev_quality)
+        self.pl_quality_combo.setCurrentIndex(q_idx if q_idx >= 0 else 0)
+        self.pl_quality_combo.blockSignals(False)
+
+    def _apply_playlist_filters(self) -> None:
+        kw = self.pl_filter_edit.text()
+        artist = str(self.pl_artist_combo.currentData() or "all")
+        quality = str(self.pl_quality_combo.currentData() or "all")
+        self.pl_track_panel.filter_tracks(keyword=kw, artist=artist, quality=quality)
+
+        is_filtered = self.pl_track_panel.is_filtered
+        self.pl_reset_filter_btn.setEnabled(is_filtered)
+        if is_filtered and self.pl_track_panel.total_count > 0:
+            self.pl_filter_count_lbl.setText(
+                f"筛选：{self.pl_track_panel.visible_count} / {self.pl_track_panel.total_count} 首"
+            )
+            self.pl_filter_count_lbl.setVisible(True)
+        else:
+            self.pl_filter_count_lbl.setVisible(False)
+        self._update_pl_favorite_buttons()
+
+    def _reset_playlist_filters(self) -> None:
+        self.pl_filter_edit.blockSignals(True)
+        self.pl_artist_combo.blockSignals(True)
+        self.pl_quality_combo.blockSignals(True)
+        self.pl_filter_edit.clear()
+        self.pl_artist_combo.setCurrentIndex(0)
+        self.pl_quality_combo.setCurrentIndex(0)
+        self.pl_filter_edit.blockSignals(False)
+        self.pl_artist_combo.blockSignals(False)
+        self.pl_quality_combo.blockSignals(False)
+        self._apply_playlist_filters()
+
+    def _get_favorite_playlist(self) -> Optional[Playlist]:
+        for pl in self._playlists:
+            if pl.is_default:
+                return pl
+        for pl in self._playlists:
+            if pl.name == "我喜欢":
+                return pl
+        return None
+
+    def _update_pl_favorite_buttons(self) -> None:
+        if not hasattr(self, "pl_fav_add_btn"):
+            return
+        sel = len(self.pl_track_panel.get_selected_tracks())
+        vis = self.pl_track_panel.visible_count
+        enabled = vis > 0 and not self._fav_op_busy
+        self.pl_fav_add_btn.setEnabled(enabled)
+        self.pl_fav_del_btn.setEnabled(enabled)
+        if sel > 0:
+            scope = f"已勾选的 {sel} 首歌曲"
+        elif self.pl_track_panel.is_filtered:
+            scope = f"当前筛选出的 {vis} 首歌曲"
+        else:
+            scope = f"当前歌单的 {vis} 首歌曲"
+        self.pl_fav_add_btn.setToolTip(f"批量添加到「我喜欢」（目标：{scope}）")
+        self.pl_fav_del_btn.setToolTip(f"批量从「我喜欢」移除（目标：{scope}）")
+
+    def _on_playlist_favorite_clicked(self, add: bool) -> None:
+        if not self.store.config.is_logged_in:
+            self._open_qr_login()
+            return
+        if self._fav_op_busy:
+            return
+        fav_pl = self._get_favorite_playlist()
+        if fav_pl is None or not fav_pl.listid:
+            QMessageBox.warning(self, "未找到「我喜欢」歌单", "未能找到账号的「我喜欢」歌单，请先点击「刷新歌单」。")
+            return
+
+        selected = self.pl_track_panel.get_selected_tracks()
+        targets = selected if selected else self.pl_track_panel.get_visible_tracks()
+        if not targets:
+            return
+
+        if selected:
+            scope_desc = f"已勾选的 {len(targets)} 首歌曲"
+        elif self.pl_track_panel.is_filtered:
+            scope_desc = f"当前筛选结果中的 {len(targets)} 首歌曲"
+        else:
+            scope_desc = f"当前歌单中的全部 {len(targets)} 首歌曲"
+
+        action_name = "喜欢" if add else "取消喜欢"
+        detail = (
+            f"确定要将{scope_desc}添加到「{fav_pl.name}」吗？\n（已在「{fav_pl.name}」中的歌曲会自动跳过）"
+            if add
+            else f"确定要将{scope_desc}从「{fav_pl.name}」中移除吗？"
+        )
+        reply = QMessageBox.question(
+            self,
+            f"确认批量{action_name}",
+            detail,
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        self._fav_op_busy = True
+        self._update_pl_favorite_buttons()
+        self.pl_hint_lbl.setText(f"正在批量{action_name}...")
+
+        fav_cache_key = fav_pl.global_collection_id or fav_pl.listid
+        cached_fav = self._playlist_cache.get(fav_cache_key)
+        current_pl = self._current_playlist
+
+        def _work() -> Dict[str, object]:
+            fav_tracks = list(cached_fav) if cached_fav is not None else self.api.get_playlist_tracks(fav_pl)
+            if add:
+                to_add, skipped = plan_favorite_add(targets, fav_tracks)
+                if not to_add:
+                    return {
+                        "add": True,
+                        "succeeded": 0,
+                        "skipped": skipped,
+                        "missing_fileid": 0,
+                        "errors": [],
+                        "fav_tracks": fav_tracks,
+                        "refreshed": False,
+                    }
+                ok_cnt, errs = self.api.add_tracks_to_playlist(fav_pl.listid, to_add)
+                refreshed_tracks = self.api.get_playlist_tracks(fav_pl) if ok_cnt > 0 else fav_tracks
+                return {
+                    "add": True,
+                    "succeeded": ok_cnt,
+                    "skipped": skipped,
+                    "missing_fileid": 0,
+                    "errors": errs,
+                    "fav_tracks": refreshed_tracks,
+                    "refreshed": ok_cnt > 0,
+                }
+            else:
+                fileids, not_in_fav, missing_fid = plan_favorite_remove(targets, fav_tracks)
+                if not fileids:
+                    return {
+                        "add": False,
+                        "succeeded": 0,
+                        "skipped": not_in_fav,
+                        "missing_fileid": missing_fid,
+                        "errors": [],
+                        "fav_tracks": fav_tracks,
+                        "refreshed": False,
+                    }
+                ok_cnt, errs = self.api.remove_tracks_from_playlist(fav_pl.listid, fileids)
+                refreshed_tracks = self.api.get_playlist_tracks(fav_pl) if ok_cnt > 0 else fav_tracks
+                return {
+                    "add": False,
+                    "succeeded": ok_cnt,
+                    "skipped": not_in_fav,
+                    "missing_fileid": missing_fid,
+                    "errors": errs,
+                    "fav_tracks": refreshed_tracks,
+                    "refreshed": ok_cnt > 0,
+                }
+
+        def _on_done(res: object) -> None:
+            data = res  # type: ignore[assignment]
+            ok_cnt = int(data["succeeded"])
+            skipped = int(data["skipped"])
+            missing_fid = int(data["missing_fileid"])
+            errs: List[str] = list(data["errors"])
+            new_fav_tracks: List[Track] = list(data["fav_tracks"])
+            refreshed = bool(data["refreshed"])
+
+            self._playlist_cache[fav_cache_key] = new_fav_tracks
+            if refreshed:
+                self._update_playlist_item_count(fav_pl, len(new_fav_tracks))
+
+            is_viewing_fav = (
+                current_pl is not None
+                and self._current_playlist is current_pl
+                and (
+                    (fav_pl.listid and current_pl.listid == fav_pl.listid)
+                    or (fav_pl.global_collection_id and current_pl.global_collection_id == fav_pl.global_collection_id)
+                )
+            )
+            if refreshed and is_viewing_fav:
+                self.pl_name_lbl.setText(f"{fav_pl.name}（共 {len(new_fav_tracks)} 首）")
+                self._refresh_playlist_filter_options(new_fav_tracks, reset_selection=False)
+                self.pl_track_panel.set_tracks(new_fav_tracks, default_checked=False)
+                self._apply_playlist_filters()
+
+            parts: List[str] = []
+            if add:
+                parts.append(f"已添加 {ok_cnt} 首到「{fav_pl.name}」")
+                if skipped:
+                    parts.append(f"已在喜欢中跳过 {skipped} 首")
+            else:
+                parts.append(f"已从「{fav_pl.name}」移除 {ok_cnt} 首")
+                if skipped:
+                    parts.append(f"不在喜欢中跳过 {skipped} 首")
+                if missing_fid:
+                    parts.append(f"缺少 fileid 无法移除 {missing_fid} 首（请刷新歌单重试）")
+            if errs:
+                parts.append(f"部分失败：{errs[0]}")
+
+            summary = "，".join(parts)
+            self.pl_hint_lbl.setText(summary)
+            self._append_log(f"批量{action_name}完成：{summary}")
+            if errs:
+                QMessageBox.warning(self, f"批量{action_name}部分失败", summary + "\n\n" + "\n".join(errs[:5]))
+            elif ok_cnt == 0 and missing_fid > 0:
+                QMessageBox.warning(self, f"批量{action_name}失败", summary)
+            else:
+                QMessageBox.information(self, f"批量{action_name}完成", summary)
+
+        def _on_err(err: str) -> None:
+            self.pl_hint_lbl.setText(f"批量{action_name}失败：{err}")
+            self._append_log(f"批量{action_name}失败: {err}")
+            QMessageBox.warning(self, f"批量{action_name}失败", str(err))
+
+        def _on_finish() -> None:
+            self._fav_op_busy = False
+            self._update_pl_favorite_buttons()
+
+        self._run_bg(_work, on_result=_on_done, on_error=_on_err, on_finished=_on_finish)
 
     def _enqueue_playlist_tracks(self, tracks: List[Track]) -> None:
         self._enqueue_tracks(tracks, subfolder="")
