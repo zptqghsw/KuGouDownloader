@@ -116,7 +116,12 @@ class SettingsPage(QWidget):
             self.quality_combo.addItem(label, key)
         dl_form.addRow("默认音质：", self.quality_combo)
 
-        self.fallback_chk = QCheckBox("目标音质无法获取时降级为次一级音质（推荐开启）")
+        q_hint = QLabel("说明：若歌曲最高音质低于所选音质，自动按歌曲最高音质下载；否则按所选音质下载。")
+        q_hint.setObjectName("mutedLabel")
+        q_hint.setWordWrap(True)
+        dl_form.addRow("", q_hint)
+
+        self.fallback_chk = QCheckBox("目标音质无法获取时自动降级为更低音质（推荐开启）")
         dl_form.addRow("", self.fallback_chk)
 
         self.concurrency_spin = QSpinBox()

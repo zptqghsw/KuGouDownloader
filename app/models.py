@@ -27,6 +27,12 @@ QUALITY_FALLBACK_ORDER: List[str] = [
     "128",
 ]
 
+VIPER_QUALITIES: tuple[str, ...] = (
+    "viper_tape",
+    "viper_atmos",
+    "viper_clear",
+)
+
 QUALITY_LABELS: Dict[str, str] = {k: v for k, v in QUALITY_OPTIONS}
 QUALITY_LABELS["super"] = "DSD 超高无损"
 
@@ -112,15 +118,75 @@ class Track:
         m, s = divmod(int(self.duration_sec), 60)
         return f"{m:02d}:{s:02d}"
 
+    def has_quality(self, quality: str) -> bool:
+        """Return True if track metadata reports the given quality tier as available."""
+        return bool(
+            self.quality_hashes.get(quality)
+            or self.quality_sizes.get(quality, 0) > 0
+            or quality in self.quality_flags
+        )
+
+    @property
+    def has_quality_metadata(self) -> bool:
+        """Return True if track metadata contains explicit quality availability info."""
+        if self.quality_flags:
+            return True
+        if any(sz > 0 for sz in self.quality_sizes.values()):
+            return True
+        return any(q != "128" and bool(h) for q, h in self.quality_hashes.items())
+
+    @property
+    def max_quality(self) -> str:
+        """Return the highest quality key reported by track metadata within QUALITY_FALLBACK_ORDER."""
+        for q in QUALITY_FALLBACK_ORDER:
+            if q != "128" and self.has_quality(q):
+                return q
+        return "128"
+
     @property
     def max_quality_badge(self) -> str:
-        if self.quality_hashes.get("high") or self.quality_sizes.get("high", 0) > 0 or "high" in self.quality_flags:
+        mq = self.max_quality
+        if mq == "viper_tape":
+            return "臻品母带"
+        if mq == "viper_atmos":
+            return "臻品全景声"
+        if mq == "viper_clear":
+            return "臻品音质"
+        if mq == "high":
             return "Hi-Res"
-        if self.quality_hashes.get("flac") or self.quality_sizes.get("flac", 0) > 0 or "flac" in self.quality_flags:
+        if mq == "flac":
             return "SQ"
-        if self.quality_hashes.get("320") or self.quality_sizes.get("320", 0) > 0 or "320" in self.quality_flags:
+        if mq == "320":
             return "HQ"
         return "标准"
+
+
+def resolve_target_quality(track: Track, requested_quality: str) -> str:
+    """Resolve effective download quality: min(requested_quality, track.max_quality).
+
+    When track metadata lacks explicit quality info, keep requested_quality so the API
+    decides. When a viper_* quality is requested and the track only carries standard
+    metadata (most list/search/album endpoints omit viper_* fields), keep requested_quality
+    for lossless/Hi-Res tracks so /song/url is still attempted for viper tiers.
+    """
+    if requested_quality not in QUALITY_FALLBACK_ORDER:
+        return requested_quality
+    if not track.has_quality_metadata:
+        return requested_quality
+
+    max_q = track.max_quality
+    req_idx = QUALITY_FALLBACK_ORDER.index(requested_quality)
+    max_idx = QUALITY_FALLBACK_ORDER.index(max_q)
+
+    # Search, album, and /playlist/track/all/new omit viper_* metadata even when a lossless
+    # track supports viper tiers on /song/url.
+    has_viper_meta = any(track.has_quality(q) for q in VIPER_QUALITIES)
+    if requested_quality in VIPER_QUALITIES and not has_viper_meta and max_q in ("high", "flac"):
+        return requested_quality
+
+    if max_idx > req_idx:
+        return max_q
+    return requested_quality
 
 
 @dataclass
@@ -155,6 +221,7 @@ class DownloadTask:
     track: Track
     requested_quality: str
     output_dir: str
+    target_quality: str = ""
     status: str = "等待中"  # 等待中 / 下载中 / 写入标签 / 已完成 / 已跳过 / 失败 / 已取消
     progress: int = 0  # 0..100
     downloaded_bytes: int = 0

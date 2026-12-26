@@ -144,7 +144,7 @@ class TrackTablePanel(QWidget):
         self.table.setHorizontalHeaderLabels(headers)
         q_hdr = self.table.horizontalHeaderItem(4)
         if q_hdr is not None:
-            q_hdr.setToolTip("歌曲在酷狗上的最高可用音质；实际下载音质以顶部下拉框所选为准（不可用时自动降级）")
+            q_hdr.setToolTip("歌曲在酷狗上的最高可用音质；若低于所选音质则自动按歌曲最高音质下载，否则按所选音质下载")
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
@@ -251,7 +251,9 @@ class TrackTablePanel(QWidget):
                 badge = tr.max_quality_badge
                 q_item = QTableWidgetItem(badge)
                 q_item.setTextAlignment(Qt.AlignCenter)
-                if badge == "Hi-Res":
+                if badge in ("臻品母带", "臻品全景声", "臻品音质"):
+                    q_item.setForeground(QColor("#7C3AED"))
+                elif badge == "Hi-Res":
                     q_item.setForeground(QColor("#B45309"))
                 elif badge == "SQ":
                     q_item.setForeground(QColor("#0066FF"))
@@ -596,6 +598,7 @@ class MainWindow(QMainWindow):
         q_lbl.setObjectName("mutedLabel")
         self.quick_quality = QComboBox()
         self.quick_quality.setMinimumWidth(165)
+        self.quick_quality.setToolTip("若歌曲最高音质低于所选音质，自动按歌曲最高音质下载；否则按所选音质下载")
         for key, label in QUALITY_OPTIONS:
             self.quick_quality.addItem(label, key)
         self.quick_quality.currentIndexChanged.connect(self._on_quick_quality_changed)

@@ -17,7 +17,14 @@ from PySide6.QtCore import QObject, Signal
 from app.api_client import ApiError, AuthExpiredError, KuGouApiClient, sanitize_filename
 from app.config_store import ConfigStore
 from app.metadata import detect_audio_extension, write_audio_metadata
-from app.models import DownloadTask, QUALITY_FALLBACK_ORDER, QUALITY_LABELS, Track
+from app.models import (
+    DownloadTask,
+    QUALITY_FALLBACK_ORDER,
+    QUALITY_LABELS,
+    Track,
+    VIPER_QUALITIES,
+    resolve_target_quality,
+)
 
 
 class DownloadManager(QObject):
@@ -88,6 +95,7 @@ class DownloadManager(QObject):
         out_key = str(base_out).lower()
 
         added = 0
+        capped = 0
         skipped_local = 0
         skipped_dup = 0
         with self._lock:
@@ -116,6 +124,8 @@ class DownloadManager(QObject):
                 seen_batch_hashes.add(h_key)
                 seen_batch_stems.add(s_key)
 
+                target_q = resolve_target_quality(tr, req_q)
+
                 # Pre-check local disk before queuing so duplicate files never waste API calls
                 if cfg.skip_existing:
                     existing = self._find_existing_file(base_out, stem)
@@ -124,6 +134,7 @@ class DownloadManager(QObject):
                             task_id=uuid.uuid4().hex[:10],
                             track=tr,
                             requested_quality=req_q,
+                            target_quality=target_q,
                             output_dir=str(base_out),
                             status="已跳过",
                             progress=100,
@@ -138,14 +149,21 @@ class DownloadManager(QObject):
                         self.task_updated.emit(skip_task)
                         continue
 
+                if target_q != req_q:
+                    capped += 1
+                    wait_msg = f"等待下载（最高音质: {QUALITY_LABELS.get(target_q, target_q)}）"
+                else:
+                    wait_msg = "等待下载"
+
                 task = DownloadTask(
                     task_id=uuid.uuid4().hex[:10],
                     track=tr,
                     requested_quality=req_q,
+                    target_quality=target_q,
                     output_dir=str(base_out),
                     status="等待中",
                     progress=0,
-                    message="等待下载",
+                    message=wait_msg,
                 )
                 self._tasks.append(task)
                 self._task_map[task.task_id] = task
@@ -158,7 +176,11 @@ class DownloadManager(QObject):
         if added or skipped_local or skipped_dup:
             parts = []
             if added:
-                parts.append(f"加入队列 {added} 首（目标音质: {QUALITY_LABELS.get(req_q, req_q)}）")
+                msg = f"加入队列 {added} 首（目标音质: {QUALITY_LABELS.get(req_q, req_q)}"
+                if capped:
+                    msg += f"，其中 {capped} 首自动按歌曲最高音质下载"
+                msg += "）"
+                parts.append(msg)
             if skipped_local:
                 parts.append(f"本地已存在跳过 {skipped_local} 首")
             if skipped_dup:
@@ -303,14 +325,54 @@ class DownloadManager(QObject):
                 return alt
             idx += 1
 
-    def _quality_candidates(self, requested: str, auto_fallback: bool) -> List[str]:
+    @staticmethod
+    def _next_lower_available(track: Optional[Track], quality: str) -> Optional[str]:
+        if quality not in QUALITY_FALLBACK_ORDER:
+            return None
+        start = QUALITY_FALLBACK_ORDER.index(quality) + 1
+        if track is not None and track.has_quality_metadata:
+            for q in QUALITY_FALLBACK_ORDER[start:]:
+                if q == "128" or track.has_quality(q):
+                    return q
+            return None
+        if start < len(QUALITY_FALLBACK_ORDER):
+            return QUALITY_FALLBACK_ORDER[start]
+        return None
+
+    def _quality_candidates(
+        self,
+        requested: str,
+        auto_fallback: bool,
+        track: Optional[Track] = None,
+    ) -> List[str]:
+        target = resolve_target_quality(track, requested) if track is not None else requested
         if not auto_fallback:
-            return [requested]
-        if requested not in QUALITY_FALLBACK_ORDER:
-            return [requested, "flac"]
-        start = QUALITY_FALLBACK_ORDER.index(requested)
-        # Only try the target quality and the single next lower tier (次一级), never drop all the way to lowest.
-        return QUALITY_FALLBACK_ORDER[start : start + 2]
+            return [target]
+        if target not in QUALITY_FALLBACK_ORDER:
+            return [target, "flac"]
+
+        candidates: List[str] = [target]
+        if track is not None and track.has_quality_metadata and target in VIPER_QUALITIES:
+            has_viper_meta = any(track.has_quality(q) for q in VIPER_QUALITIES)
+            max_q = track.max_quality
+            if not has_viper_meta and max_q in ("high", "flac"):
+                # Endpoints omit viper_* metadata, so try lower viper tiers first then fall back to known max_q.
+                req_idx = QUALITY_FALLBACK_ORDER.index(target)
+                for q in QUALITY_FALLBACK_ORDER[req_idx + 1 :]:
+                    if q in VIPER_QUALITIES:
+                        candidates.append(q)
+                if max_q not in candidates:
+                    candidates.append(max_q)
+                nxt = self._next_lower_available(track, max_q)
+                if nxt and nxt not in candidates:
+                    candidates.append(nxt)
+                return candidates
+
+        # Try target quality and the single next available lower tier.
+        nxt = self._next_lower_available(track, target)
+        if nxt and nxt not in candidates:
+            candidates.append(nxt)
+        return candidates
 
     def _run_task(self, task_id: str) -> None:
         try:
@@ -423,8 +485,12 @@ class DownloadManager(QObject):
                     notes.append(f"{sz_bytes / (1024 * 1024):.1f} MB")
             except OSError:
                 pass
+            target_q = task.target_quality or task.requested_quality
             if task.actual_quality != task.requested_quality:
-                notes.append("已降级")
+                if target_q != task.requested_quality and task.actual_quality == target_q:
+                    notes.append("已按最高音质下载")
+                else:
+                    notes.append("已降级")
             if task.is_preview:
                 notes.append("试听片段")
             if not tagged:
@@ -454,7 +520,20 @@ class DownloadManager(QObject):
 
     def _fetch_url_with_fallback(self, task: DownloadTask) -> Tuple[Optional[dict], str]:
         cfg = self.store.config
-        candidates = self._quality_candidates(task.requested_quality, cfg.auto_fallback_quality)
+        target_q = resolve_target_quality(task.track, task.requested_quality)
+        task.target_quality = target_q
+        if target_q != task.requested_quality:
+            req_label = QUALITY_LABELS.get(task.requested_quality, task.requested_quality)
+            tgt_label = QUALITY_LABELS.get(target_q, target_q)
+            self._emit_log(
+                f"自动匹配最高音质: {task.track.title}-{task.track.artist} "
+                f"[所选 {req_label} > 最高 {tgt_label}，按 {tgt_label} 下载]"
+            )
+        candidates = self._quality_candidates(
+            task.requested_quality,
+            cfg.auto_fallback_quality,
+            track=task.track,
+        )
         last_err = ""
         for idx, q in enumerate(candidates):
             if self._cancelled:
@@ -486,7 +565,7 @@ class DownloadManager(QObject):
                 continue
         if len(candidates) > 1:
             tried = " / ".join(QUALITY_LABELS.get(c, c) for c in candidates)
-            return None, f"目标及次一级音质均无法获取（已尝试: {tried}）：{last_err}"
+            return None, f"目标及降级音质均无法获取（已尝试: {tried}）：{last_err}"
         return None, last_err
 
     def _download_stream_with_retry(self, task: DownloadTask, urls: List[str]) -> Tuple[Optional[Path], bytes, str]:
