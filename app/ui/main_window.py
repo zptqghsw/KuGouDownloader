@@ -1,0 +1,1518 @@
+"""Main application window for KuGou Concept Edition Batch Music Downloader."""
+
+from __future__ import annotations
+
+import datetime
+import math
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from PySide6.QtCore import Qt, QThreadPool, QUrl, Signal
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QPainter, QPainterPath, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QButtonGroup,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app import __app_name__, __version__
+from app.api_client import KuGouApiClient
+from app.config_store import ConfigStore
+from app.downloader import DownloadManager
+from app.models import Album, DownloadTask, Playlist, QUALITY_LABELS, QUALITY_OPTIONS, Track
+from app.ui.qr_dialog import QRLoginDialog
+from app.ui.settings_dialog import SettingsPage
+from app.ui.workers import FunctionWorker
+
+
+def _make_round_pixmap(pix: QPixmap, size: int) -> QPixmap:
+    if pix.isNull():
+        return pix
+    scaled = pix.scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+    x = max(0, (scaled.width() - size) // 2)
+    y = max(0, (scaled.height() - size) // 2)
+    cropped = scaled.copy(x, y, size, size)
+    out = QPixmap(size, size)
+    out.fill(Qt.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.Antialiasing)
+    path = QPainterPath()
+    path.addEllipse(0, 0, size, size)
+    painter.setClipPath(path)
+    painter.drawPixmap(0, 0, cropped)
+    painter.end()
+    return out
+
+
+def _format_speed(bps: float) -> str:
+    if bps <= 0:
+        return "-"
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024 * 1024):.2f} MB/s"
+    if bps >= 1024:
+        return f"{bps / 1024:.0f} KB/s"
+    return f"{bps:.0f} B/s"
+
+
+def _open_folder(path: str, select_file: Optional[str] = None) -> None:
+    if select_file and Path(select_file).exists() and sys.platform == "win32":
+        subprocess.Popen(["explorer", "/select,", str(Path(select_file))])
+        return
+    p = Path(path)
+    p.mkdir(parents=True, exist_ok=True)
+    QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+
+
+class TrackTablePanel(QWidget):
+    """Reusable table of Track items with checkboxes, filtering, streaming append, and full-list selection."""
+
+    download_requested = Signal(list)  # List[Track]
+
+    def __init__(self, show_track_no: bool = False, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._show_track_no = show_track_no
+        self._all_tracks: List[Track] = []
+        self._visible_tracks: List[Track] = []
+        self._checked_indices: set[int] = set()
+        self._auto_check_new: bool = False
+        self._filter_keyword: str = ""
+        self._updating = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        # Action toolbar
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.select_all_btn = QPushButton("全选")
+        self.select_all_btn.clicked.connect(lambda: self._set_all_checks(True))
+        self.invert_btn = QPushButton("反选")
+        self.invert_btn.clicked.connect(self._invert_checks)
+        self.clear_btn = QPushButton("清空")
+        self.clear_btn.clicked.connect(lambda: self._set_all_checks(False))
+
+        self.sel_label = QLabel("已选 0 / 0 首")
+        self.sel_label.setObjectName("mutedLabel")
+
+        self.download_sel_btn = QPushButton("下载所选")
+        self.download_sel_btn.setObjectName("primaryBtn")
+        self.download_sel_btn.clicked.connect(self._emit_selected)
+
+        self.download_all_btn = QPushButton("下载全部")
+        self.download_all_btn.clicked.connect(self._emit_all)
+
+        bar.addWidget(self.select_all_btn)
+        bar.addWidget(self.invert_btn)
+        bar.addWidget(self.clear_btn)
+        bar.addSpacing(6)
+        bar.addWidget(self.sel_label)
+        bar.addStretch()
+        bar.addWidget(self.download_all_btn)
+        bar.addWidget(self.download_sel_btn)
+        layout.addLayout(bar)
+
+        # Table
+        self.table = QTableWidget(0, 6)
+        headers = ["选择", "歌名", "歌手", "专辑", "最高音质", "时长"]
+        if self._show_track_no:
+            headers[0] = "序号"
+        self.table.setHorizontalHeaderLabels(headers)
+        q_hdr = self.table.horizontalHeaderItem(4)
+        if q_hdr is not None:
+            q_hdr.setToolTip("歌曲在酷狗上的最高可用音质；实际下载音质以顶部下拉框所选为准（不可用时自动降级）")
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(38)
+        self.table.setShowGrid(False)
+
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.Fixed)
+        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.Interactive)
+        hdr.setSectionResizeMode(3, QHeaderView.Interactive)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        self.table.setColumnWidth(0, 72 if self._show_track_no else 46)
+        self.table.setColumnWidth(2, 160)
+        self.table.setColumnWidth(3, 180)
+
+        self.table.itemChanged.connect(self._on_item_changed)
+        self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
+        layout.addWidget(self.table, 1)
+
+    def set_tracks(self, tracks: List[Track], default_checked: bool = False) -> None:
+        self._all_tracks = list(tracks)
+        self._auto_check_new = default_checked
+        self._filter_keyword = ""
+        self._render_tracks(self._all_tracks, default_checked=default_checked)
+
+    def append_tracks(self, new_tracks: List[Track]) -> None:
+        """Append API-fetched batch directly to the table without resetting scroll or checks."""
+        if not new_tracks:
+            return
+        self._all_tracks.extend(new_tracks)
+        kw = self._filter_keyword
+        if kw:
+            matched = [
+                t for t in new_tracks
+                if kw in t.title.lower() or kw in t.artist.lower() or kw in t.album.lower()
+            ]
+        else:
+            matched = list(new_tracks)
+        if not matched:
+            self._update_sel_label()
+            return
+        start = len(self._visible_tracks)
+        self._visible_tracks.extend(matched)
+        if self._auto_check_new:
+            self._checked_indices.update(range(start, len(self._visible_tracks)))
+        self._append_rows_to_table(start, len(self._visible_tracks))
+        self._update_sel_label()
+
+    def filter_tracks(self, keyword: str) -> None:
+        kw = keyword.strip().lower()
+        self._filter_keyword = kw
+        if not kw:
+            self._render_tracks(self._all_tracks, default_checked=self._auto_check_new)
+            return
+        filtered = [
+            t for t in self._all_tracks
+            if kw in t.title.lower() or kw in t.artist.lower() or kw in t.album.lower()
+        ]
+        self._render_tracks(filtered, default_checked=self._auto_check_new)
+
+    def _render_tracks(self, tracks: List[Track], default_checked: bool = False) -> None:
+        self._visible_tracks = list(tracks)
+        self._checked_indices = set(range(len(self._visible_tracks))) if default_checked else set()
+        self._updating = True
+        self.table.setRowCount(0)
+        self.table.verticalScrollBar().setValue(0)
+        self._updating = False
+        self._append_rows_to_table(0, len(self._visible_tracks))
+        self._update_sel_label()
+
+    def _append_rows_to_table(self, start: int, end: int) -> None:
+        if end <= start:
+            return
+        self._updating = True
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(end)
+            for row in range(start, end):
+                tr = self._visible_tracks[row]
+                is_checked = row in self._checked_indices
+
+                chk_text = f"{tr.track_number or (row + 1):02d}" if self._show_track_no else ""
+                chk_item = QTableWidgetItem(chk_text)
+                chk_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+                chk_item.setCheckState(Qt.Checked if is_checked else Qt.Unchecked)
+                chk_item.setTextAlignment(Qt.AlignCenter)
+                self.table.setItem(row, 0, chk_item)
+
+                title_item = QTableWidgetItem(tr.title)
+                title_item.setToolTip(f"{tr.title} - {tr.artist}")
+                self.table.setItem(row, 1, title_item)
+
+                artist_item = QTableWidgetItem(tr.artist)
+                artist_item.setToolTip(tr.artist)
+                self.table.setItem(row, 2, artist_item)
+
+                album_item = QTableWidgetItem(tr.album or "-")
+                album_item.setToolTip(tr.album or "")
+                self.table.setItem(row, 3, album_item)
+
+                badge = tr.max_quality_badge
+                q_item = QTableWidgetItem(badge)
+                q_item.setTextAlignment(Qt.AlignCenter)
+                if badge == "Hi-Res":
+                    q_item.setForeground(QColor("#B45309"))
+                elif badge == "SQ":
+                    q_item.setForeground(QColor("#0066FF"))
+                elif badge == "HQ":
+                    q_item.setForeground(QColor("#059669"))
+                else:
+                    q_item.setForeground(QColor("#6B7280"))
+                self.table.setItem(row, 4, q_item)
+
+                dur_item = QTableWidgetItem(tr.duration_text)
+                dur_item.setTextAlignment(Qt.AlignCenter)
+                dur_item.setForeground(QColor("#6B7280"))
+                self.table.setItem(row, 5, dur_item)
+
+                if is_checked:
+                    self._apply_row_checked_style(row, True)
+        finally:
+            self.table.setUpdatesEnabled(True)
+            self._updating = False
+
+    def _apply_row_checked_style(self, row: int, checked: bool) -> None:
+        brush = QBrush(QColor("#E8F1FF")) if checked else QBrush()
+        for col in range(self.table.columnCount()):
+            cell = self.table.item(row, col)
+            if cell is not None:
+                cell.setBackground(brush)
+
+    def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        if not self._updating and item.column() == 0:
+            checked = item.checkState() == Qt.Checked
+            if checked:
+                self._checked_indices.add(item.row())
+            else:
+                self._checked_indices.discard(item.row())
+            self._updating = True
+            self._apply_row_checked_style(item.row(), checked)
+            self._updating = False
+            self._update_sel_label()
+
+    def _on_row_double_clicked(self, row: int, col: int) -> None:
+        if col == 0:
+            return
+        chk = self.table.item(row, 0)
+        if chk is not None:
+            chk.setCheckState(Qt.Unchecked if chk.checkState() == Qt.Checked else Qt.Checked)
+
+    def _set_all_checks(self, checked: bool) -> None:
+        # Operate on the FULL dataset, not just currently loaded rows
+        self._auto_check_new = checked
+        if checked:
+            self._checked_indices = set(range(len(self._visible_tracks)))
+        else:
+            self._checked_indices.clear()
+        self._updating = True
+        state = Qt.Checked if checked else Qt.Unchecked
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, 0)
+            if it:
+                it.setCheckState(state)
+            self._apply_row_checked_style(r, checked)
+        self._updating = False
+        self._update_sel_label()
+
+    def _invert_checks(self) -> None:
+        # Invert selection across the FULL dataset
+        self._auto_check_new = not self._auto_check_new
+        all_idx = set(range(len(self._visible_tracks)))
+        self._checked_indices = all_idx - self._checked_indices
+        self._updating = True
+        for r in range(self.table.rowCount()):
+            new_checked = r in self._checked_indices
+            it = self.table.item(r, 0)
+            if it:
+                it.setCheckState(Qt.Checked if new_checked else Qt.Unchecked)
+            self._apply_row_checked_style(r, new_checked)
+        self._updating = False
+        self._update_sel_label()
+
+    def get_selected_tracks(self) -> List[Track]:
+        return [
+            self._visible_tracks[i]
+            for i in sorted(self._checked_indices)
+            if 0 <= i < len(self._visible_tracks)
+        ]
+
+    def _update_sel_label(self) -> None:
+        sel = len(self._checked_indices)
+        tot = len(self._visible_tracks)
+        self.sel_label.setText(f"已选 {sel} / {tot} 首")
+        self.download_sel_btn.setEnabled(sel > 0)
+        self.download_all_btn.setEnabled(tot > 0)
+
+    def _emit_selected(self) -> None:
+        tracks = self.get_selected_tracks()
+        if tracks:
+            self.download_requested.emit(tracks)
+
+    def _emit_all(self) -> None:
+        if self._visible_tracks:
+            self.download_requested.emit(list(self._visible_tracks))
+
+
+class MainWindow(QMainWindow):
+    """Main desktop window combining Playlists, Song Search, Album Search, Queue, and Settings."""
+
+    _log_signal = Signal(str)
+    _auth_expired_signal = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(f"{__app_name__} v{__version__}")
+        self.resize(1220, 780)
+        self.setMinimumSize(980, 640)
+
+        self.store = ConfigStore()
+        self._log_signal.connect(self._append_log)
+        self._auth_expired_signal.connect(self._on_auth_expired)
+        self._auth_prompt_active = False
+        self._last_auth_prompt_ts = 0.0
+        self.api = KuGouApiClient(
+            self.store,
+            log_callback=self._log_signal.emit,
+            auth_expired_callback=self._auth_expired_signal.emit,
+        )
+        self.downloader = DownloadManager(self.api, self.store, self)
+        self.downloader.log_message.connect(self._append_log)
+        self.downloader.task_added.connect(self._on_task_added)
+        self.downloader.task_updated.connect(self._on_task_updated)
+        self.downloader.queue_changed.connect(self._on_queue_changed)
+
+        self.pool = QThreadPool.globalInstance()
+        self._workers: List[FunctionWorker] = []
+
+        # State
+        self._playlists: List[Playlist] = []
+        self._current_playlist: Optional[Playlist] = None
+        self._playlist_cache: Dict[str, List[Track]] = {}
+        self._pl_load_gen: int = 0
+        self._pl_loaded_tracks: List[Track] = []
+        self._song_page = 1
+        self._song_total = 0
+        self._song_keyword = ""
+        self._album_page = 1
+        self._album_total = 0
+        self._album_keyword = ""
+        self._albums: List[Album] = []
+        self._current_album: Optional[Album] = None
+        self._task_rows: Dict[str, int] = {}
+
+        self._build_ui()
+        self._sync_quick_bar()
+        self._update_account_card()
+        self._append_log(f"程序已启动 | API: {self.api.base_url} | 下载目录: {self.store.config.download_dir}")
+
+        # Background startup init: register device + refresh login info if already logged in
+        self._run_bg(self._startup_init, on_result=self._on_startup_done)
+
+    # ------------------------------------------------------------------
+    # Worker helper
+    # ------------------------------------------------------------------
+
+    def _run_bg(self, fn, *args, on_result=None, on_error=None, on_finished=None) -> FunctionWorker:
+        worker = FunctionWorker(fn, *args)
+        self._workers.append(worker)
+        if on_result:
+            worker.signals.result.connect(on_result)
+        if on_error:
+            worker.signals.error.connect(on_error)
+        else:
+            worker.signals.error.connect(lambda e: self._append_log(f"错误: {e}"))
+
+        def _cleanup():
+            if worker in self._workers:
+                self._workers.remove(worker)
+            if on_finished:
+                on_finished()
+
+        worker.signals.finished.connect(_cleanup)
+        self.pool.start(worker)
+        return worker
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        central.setObjectName("centralWidget")
+        self.setCentralWidget(central)
+
+        root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Left Sidebar
+        sidebar = self._build_sidebar()
+        root.addWidget(sidebar)
+
+        # Right Main Content Area
+        right_wrap = QWidget()
+        right_layout = QVBoxLayout(right_wrap)
+        right_layout.setContentsMargins(16, 14, 16, 12)
+        right_layout.setSpacing(12)
+
+        right_layout.addWidget(self._build_top_bar())
+
+        self.stack = QStackedWidget()
+        self.playlists_page = self._build_playlists_page()
+        self.song_search_page = self._build_song_search_page()
+        self.album_search_page = self._build_album_search_page()
+        self.queue_page = self._build_queue_page()
+        self.settings_page = SettingsPage(self.store, self.api)
+        self.settings_page.settings_saved.connect(self._on_settings_saved)
+        self.settings_page.logout_requested.connect(self._on_logout)
+
+        self.stack.addWidget(self.playlists_page)
+        self.stack.addWidget(self.song_search_page)
+        self.stack.addWidget(self.album_search_page)
+        self.stack.addWidget(self.queue_page)
+        self.stack.addWidget(self.settings_page)
+
+        right_layout.addWidget(self.stack, 1)
+        right_layout.addWidget(self._build_log_drawer())
+
+        root.addWidget(right_wrap, 1)
+        self.nav_buttons[0].setChecked(True)
+
+    def _build_sidebar(self) -> QFrame:
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(226)
+        layout = QVBoxLayout(sidebar)
+        layout.setContentsMargins(14, 18, 14, 14)
+        layout.setSpacing(6)
+
+        # Brand
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        logo = QLabel("♫")
+        logo.setFixedSize(36, 36)
+        logo.setAlignment(Qt.AlignCenter)
+        logo.setStyleSheet(
+            "background-color: #0066FF; color: #FFFFFF; border-radius: 10px; font-size: 18px; font-weight: 700;"
+        )
+        brand_col = QVBoxLayout()
+        brand_col.setSpacing(0)
+        b_title = QLabel("酷狗下载器")
+        b_title.setObjectName("brandTitle")
+        b_sub = QLabel("概念版批量工具")
+        b_sub.setObjectName("brandSub")
+        brand_col.addWidget(b_title)
+        brand_col.addWidget(b_sub)
+        brand_row.addWidget(logo)
+        brand_row.addLayout(brand_col, 1)
+        layout.addLayout(brand_row)
+        layout.addSpacing(14)
+
+        # Navigation buttons
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+        nav_items = [
+            ("我的歌单", 0),
+            ("搜索歌曲", 1),
+            ("搜索专辑", 2),
+            ("下载队列", 3),
+            ("系统设置", 4),
+        ]
+        self.nav_buttons: List[QPushButton] = []
+        for text, idx in nav_items:
+            btn = QPushButton(text)
+            btn.setObjectName("navBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda checked=False, i=idx: self._switch_page(i))
+            self.nav_group.addButton(btn, idx)
+            self.nav_buttons.append(btn)
+            layout.addWidget(btn)
+
+        layout.addStretch()
+
+        # Account card
+        acc = QFrame()
+        acc.setObjectName("accountCard")
+        acc_layout = QVBoxLayout(acc)
+        acc_layout.setContentsMargins(12, 12, 12, 12)
+        acc_layout.setSpacing(8)
+
+        info_row = QHBoxLayout()
+        info_row.setSpacing(10)
+        self.avatar_lbl = QLabel("👤")
+        self.avatar_lbl.setFixedSize(40, 40)
+        self.avatar_lbl.setAlignment(Qt.AlignCenter)
+        self.avatar_lbl.setStyleSheet(
+            "background-color: #E5EBF5; border-radius: 20px; font-size: 18px; color: #64748B;"
+        )
+        name_col = QVBoxLayout()
+        name_col.setSpacing(2)
+        self.acc_name_lbl = QLabel("未登录")
+        self.acc_name_lbl.setObjectName("accountName")
+        self.acc_sub_lbl = QLabel("点击下方扫码登录")
+        self.acc_sub_lbl.setObjectName("accountSub")
+        self.vip_badge_lbl = QLabel("")
+        self.vip_badge_lbl.setObjectName("vipBadge")
+        self.vip_badge_lbl.setVisible(False)
+        self.acc_name_lbl.setWordWrap(True)
+        name_col.addWidget(self.acc_name_lbl)
+        name_col.addWidget(self.acc_sub_lbl)
+        name_col.addWidget(self.vip_badge_lbl, 0, Qt.AlignLeft)
+        info_row.addWidget(self.avatar_lbl)
+        info_row.addLayout(name_col, 1)
+        acc_layout.addLayout(info_row)
+
+        self.login_btn = QPushButton("扫码登录")
+        self.login_btn.setObjectName("primaryBtn")
+        self.login_btn.clicked.connect(self._open_qr_login)
+        acc_layout.addWidget(self.login_btn)
+
+        acc_actions = QHBoxLayout()
+        acc_actions.setContentsMargins(0, 0, 0, 0)
+        acc_actions.setSpacing(6)
+        self.refresh_acc_btn = QPushButton("刷新")
+        self.refresh_acc_btn.clicked.connect(self._refresh_account)
+        self.logout_acc_btn = QPushButton("退出")
+        self.logout_acc_btn.clicked.connect(self._on_logout)
+        acc_actions.addWidget(self.refresh_acc_btn)
+        acc_actions.addWidget(self.logout_acc_btn)
+        self.acc_actions_widget = QWidget()
+        self.acc_actions_widget.setLayout(acc_actions)
+        acc_layout.addWidget(self.acc_actions_widget)
+
+        layout.addWidget(acc)
+        return sidebar
+
+    def _build_top_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("topBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(12)
+
+        q_lbl = QLabel("音质：")
+        q_lbl.setObjectName("mutedLabel")
+        self.quick_quality = QComboBox()
+        self.quick_quality.setMinimumWidth(165)
+        for key, label in QUALITY_OPTIONS:
+            self.quick_quality.addItem(label, key)
+        self.quick_quality.currentIndexChanged.connect(self._on_quick_quality_changed)
+
+        c_lbl = QLabel("并发：")
+        c_lbl.setObjectName("mutedLabel")
+        self.quick_concurrency = QSpinBox()
+        self.quick_concurrency.setRange(1, 8)
+        self.quick_concurrency.setMinimumWidth(78)
+        self.quick_concurrency.setAlignment(Qt.AlignCenter)
+        self.quick_concurrency.setToolTip("同时下载数（默认 5，过高可能触发风控）")
+        self.quick_concurrency.valueChanged.connect(self._on_quick_concurrency_changed)
+
+        d_lbl = QLabel("保存至：")
+        d_lbl.setObjectName("mutedLabel")
+        self.quick_dir_edit = QLineEdit()
+        self.quick_dir_edit.setReadOnly(True)
+        self.quick_dir_edit.setMinimumWidth(180)
+        pick_btn = QPushButton("选择目录")
+        pick_btn.clicked.connect(self._quick_pick_dir)
+        open_btn = QPushButton("打开")
+        open_btn.clicked.connect(lambda: _open_folder(self.store.config.download_dir))
+
+        layout.addWidget(q_lbl)
+        layout.addWidget(self.quick_quality)
+        layout.addWidget(c_lbl)
+        layout.addWidget(self.quick_concurrency)
+        layout.addWidget(d_lbl)
+        layout.addWidget(self.quick_dir_edit, 1)
+        layout.addWidget(pick_btn)
+        layout.addWidget(open_btn)
+        return bar
+
+    def _build_playlists_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        head = QHBoxLayout()
+        title = QLabel("我的歌单")
+        title.setObjectName("pageTitle")
+        self.pl_hint_lbl = QLabel("登录后即可同步酷狗账号的创建与收藏歌单")
+        self.pl_hint_lbl.setObjectName("mutedLabel")
+        self.pl_refresh_btn = QPushButton("刷新歌单")
+        self.pl_refresh_btn.clicked.connect(self._load_playlists)
+        head.addWidget(title)
+        head.addSpacing(8)
+        head.addWidget(self.pl_hint_lbl)
+        head.addStretch()
+        head.addWidget(self.pl_refresh_btn)
+        layout.addLayout(head)
+
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(8)
+
+        # Left playlist list
+        left_card = QFrame()
+        left_card.setObjectName("card")
+        left_layout = QVBoxLayout(left_card)
+        left_layout.setContentsMargins(10, 10, 10, 10)
+        left_layout.setSpacing(8)
+        pl_title = QLabel("歌单列表")
+        pl_title.setStyleSheet("font-weight: 600; color: #374151;")
+        self.playlist_list = QListWidget()
+        self.playlist_list.currentRowChanged.connect(self._on_playlist_selected)
+        left_layout.addWidget(pl_title)
+        left_layout.addWidget(self.playlist_list, 1)
+        splitter.addWidget(left_card)
+
+        # Right track table
+        right_card = QFrame()
+        right_card.setObjectName("card")
+        right_layout = QVBoxLayout(right_card)
+        right_layout.setContentsMargins(12, 10, 12, 10)
+        right_layout.setSpacing(8)
+
+        info_row = QHBoxLayout()
+        self.pl_name_lbl = QLabel("请从左侧选择歌单")
+        self.pl_name_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #111827;")
+        self.pl_filter_edit = QLineEdit()
+        self.pl_filter_edit.setPlaceholderText("筛选当前歌单内的歌名 / 歌手 / 专辑...")
+        self.pl_filter_edit.setMaximumWidth(280)
+        info_row.addWidget(self.pl_name_lbl, 1)
+        info_row.addWidget(self.pl_filter_edit)
+        right_layout.addLayout(info_row)
+
+        self.pl_track_panel = TrackTablePanel(show_track_no=False)
+        self.pl_track_panel.download_requested.connect(self._enqueue_playlist_tracks)
+        self.pl_filter_edit.textChanged.connect(self.pl_track_panel.filter_tracks)
+        right_layout.addWidget(self.pl_track_panel, 1)
+
+        splitter.addWidget(right_card)
+        splitter.setSizes([270, 700])
+        layout.addWidget(splitter, 1)
+        return page
+
+    def _build_song_search_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        head = QHBoxLayout()
+        title = QLabel("搜索歌曲")
+        title.setObjectName("pageTitle")
+        self.song_status_lbl = QLabel("输入歌名或歌手关键词进行搜索")
+        self.song_status_lbl.setObjectName("mutedLabel")
+        head.addWidget(title)
+        head.addSpacing(8)
+        head.addWidget(self.song_status_lbl)
+        head.addStretch()
+        layout.addLayout(head)
+
+        card = QFrame()
+        card.setObjectName("card")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(14, 12, 14, 12)
+        card_layout.setSpacing(10)
+
+        s_row = QHBoxLayout()
+        s_row.setSpacing(8)
+        self.song_search_edit = QLineEdit()
+        self.song_search_edit.setPlaceholderText("输入歌名或歌手，例如：周杰伦 / 海阔天空...")
+        self.song_search_edit.returnPressed.connect(lambda: self._search_songs(page=1))
+        self.song_search_btn = QPushButton("搜索")
+        self.song_search_btn.setObjectName("primaryBtn")
+        self.song_search_btn.clicked.connect(lambda: self._search_songs(page=1))
+        s_row.addWidget(self.song_search_edit, 1)
+        s_row.addWidget(self.song_search_btn)
+        card_layout.addLayout(s_row)
+
+        self.song_track_panel = TrackTablePanel(show_track_no=False)
+        self.song_track_panel.download_requested.connect(self._enqueue_tracks)
+        card_layout.addWidget(self.song_track_panel, 1)
+
+        # Pagination
+        pg_row = QHBoxLayout()
+        self.song_prev_btn = QPushButton("上一页")
+        self.song_prev_btn.clicked.connect(lambda: self._search_songs(self._song_page - 1))
+        self.song_page_lbl = QLabel("第 0 / 0 页")
+        self.song_page_lbl.setObjectName("mutedLabel")
+        self.song_next_btn = QPushButton("下一页")
+        self.song_next_btn.clicked.connect(lambda: self._search_songs(self._song_page + 1))
+        pg_row.addStretch()
+        pg_row.addWidget(self.song_prev_btn)
+        pg_row.addWidget(self.song_page_lbl)
+        pg_row.addWidget(self.song_next_btn)
+        pg_row.addStretch()
+        card_layout.addLayout(pg_row)
+
+        layout.addWidget(card, 1)
+        self._update_song_pagination()
+        return page
+
+    def _build_album_search_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        head = QHBoxLayout()
+        title = QLabel("搜索专辑")
+        title.setObjectName("pageTitle")
+        self.album_status_lbl = QLabel("搜索专辑后可预览曲目或一键下载整张专辑")
+        self.album_status_lbl.setObjectName("mutedLabel")
+        head.addWidget(title)
+        head.addSpacing(8)
+        head.addWidget(self.album_status_lbl)
+        head.addStretch()
+        layout.addLayout(head)
+
+        s_card = QFrame()
+        s_card.setObjectName("card")
+        s_row = QHBoxLayout(s_card)
+        s_row.setContentsMargins(14, 10, 14, 10)
+        s_row.setSpacing(8)
+        self.album_search_edit = QLineEdit()
+        self.album_search_edit.setPlaceholderText("输入专辑名或歌手，例如：叶惠美 / 乐与怒...")
+        self.album_search_edit.returnPressed.connect(lambda: self._search_albums(page=1))
+        self.album_search_btn = QPushButton("搜索专辑")
+        self.album_search_btn.setObjectName("primaryBtn")
+        self.album_search_btn.clicked.connect(lambda: self._search_albums(page=1))
+        s_row.addWidget(self.album_search_edit, 1)
+        s_row.addWidget(self.album_search_btn)
+        layout.addWidget(s_card)
+
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(8)
+
+        # Left album results
+        left_card = QFrame()
+        left_card.setObjectName("card")
+        left_layout = QVBoxLayout(left_card)
+        left_layout.setContentsMargins(10, 10, 10, 10)
+        left_layout.setSpacing(8)
+
+        self.album_list = QListWidget()
+        self.album_list.currentRowChanged.connect(self._on_album_selected)
+        left_layout.addWidget(self.album_list, 1)
+
+        pg_row = QHBoxLayout()
+        self.album_prev_btn = QPushButton("上一页")
+        self.album_prev_btn.clicked.connect(lambda: self._search_albums(self._album_page - 1))
+        self.album_page_lbl = QLabel("0/0")
+        self.album_page_lbl.setObjectName("mutedLabel")
+        self.album_next_btn = QPushButton("下一页")
+        self.album_next_btn.clicked.connect(lambda: self._search_albums(self._album_page + 1))
+        pg_row.addWidget(self.album_prev_btn)
+        pg_row.addStretch()
+        pg_row.addWidget(self.album_page_lbl)
+        pg_row.addStretch()
+        pg_row.addWidget(self.album_next_btn)
+        left_layout.addLayout(pg_row)
+        splitter.addWidget(left_card)
+
+        # Right album detail & tracks
+        right_card = QFrame()
+        right_card.setObjectName("card")
+        right_layout = QVBoxLayout(right_card)
+        right_layout.setContentsMargins(12, 12, 12, 10)
+        right_layout.setSpacing(10)
+
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(12)
+        self.album_cover_lbl = QLabel("💿")
+        self.album_cover_lbl.setFixedSize(72, 72)
+        self.album_cover_lbl.setAlignment(Qt.AlignCenter)
+        self.album_cover_lbl.setStyleSheet(
+            "background-color: #F1F5F9; border: 1px solid #E5EAF2; border-radius: 10px; font-size: 28px;"
+        )
+        info_col = QVBoxLayout()
+        info_col.setSpacing(3)
+        self.album_name_lbl = QLabel("请从左侧选择专辑")
+        self.album_name_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #111827;")
+        self.album_meta_lbl = QLabel("")
+        self.album_meta_lbl.setObjectName("mutedLabel")
+        self.album_meta_lbl.setWordWrap(True)
+        info_col.addWidget(self.album_name_lbl)
+        info_col.addWidget(self.album_meta_lbl)
+        self.dl_whole_album_btn = QPushButton("下载整张专辑")
+        self.dl_whole_album_btn.setObjectName("primaryBtn")
+        self.dl_whole_album_btn.setEnabled(False)
+        self.dl_whole_album_btn.clicked.connect(self._download_current_album)
+        meta_row.addWidget(self.album_cover_lbl)
+        meta_row.addLayout(info_col, 1)
+        meta_row.addWidget(self.dl_whole_album_btn)
+        right_layout.addLayout(meta_row)
+
+        self.album_track_panel = TrackTablePanel(show_track_no=True)
+        self.album_track_panel.download_requested.connect(self._enqueue_album_tracks)
+        right_layout.addWidget(self.album_track_panel, 1)
+        splitter.addWidget(right_card)
+
+        splitter.setSizes([320, 650])
+        layout.addWidget(splitter, 1)
+        self._update_album_pagination()
+        return page
+
+    def _build_queue_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        head = QHBoxLayout()
+        title = QLabel("下载队列")
+        title.setObjectName("pageTitle")
+        self.pause_btn = QPushButton("暂停队列")
+        self.pause_btn.clicked.connect(self._toggle_pause)
+        self.retry_btn = QPushButton("重试失败")
+        self.retry_btn.clicked.connect(self.downloader.retry_failed)
+        self.cancel_pending_btn = QPushButton("取消等待")
+        self.cancel_pending_btn.clicked.connect(self.downloader.cancel_pending)
+        self.clear_done_btn = QPushButton("清理已完成")
+        self.clear_done_btn.clicked.connect(self._clear_finished_tasks)
+        open_dir_btn = QPushButton("打开目录")
+        open_dir_btn.clicked.connect(lambda: _open_folder(self.store.config.download_dir))
+
+        head.addWidget(title)
+        head.addStretch()
+        head.addWidget(self.pause_btn)
+        head.addWidget(self.retry_btn)
+        head.addWidget(self.cancel_pending_btn)
+        head.addWidget(self.clear_done_btn)
+        head.addWidget(open_dir_btn)
+        layout.addLayout(head)
+
+        # Stats row
+        stats_row = QHBoxLayout()
+        stats_row.setSpacing(10)
+        self.stat_labels: Dict[str, QLabel] = {}
+        for key, label, color in (
+            ("total", "总任务", "#111827"),
+            ("pending", "等待中", "#4B5563"),
+            ("active", "进行中", "#0066FF"),
+            ("done", "已完成", "#059669"),
+            ("skipped", "已跳过", "#D97706"),
+            ("failed", "失败", "#DC2626"),
+        ):
+            sc = QFrame()
+            sc.setObjectName("statCard")
+            sl = QVBoxLayout(sc)
+            sl.setContentsMargins(14, 8, 14, 8)
+            sl.setSpacing(0)
+            val = QLabel("0")
+            val.setObjectName("statValue")
+            val.setStyleSheet(f"font-size: 18px; font-weight: 700; color: {color};")
+            lbl = QLabel(label)
+            lbl.setObjectName("statLabel")
+            sl.addWidget(val)
+            sl.addWidget(lbl)
+            stats_row.addWidget(sc)
+            self.stat_labels[key] = val
+        layout.addLayout(stats_row)
+
+        # Queue table
+        card = QFrame()
+        card.setObjectName("card")
+        c_layout = QVBoxLayout(card)
+        c_layout.setContentsMargins(12, 10, 12, 10)
+
+        self.queue_table = QTableWidget(0, 6)
+        self.queue_table.setHorizontalHeaderLabels(["歌曲", "歌手", "进度", "速度", "状态", "详情 / 音质"])
+        self.queue_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.queue_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.queue_table.setAlternatingRowColors(True)
+        self.queue_table.verticalHeader().setVisible(False)
+        self.queue_table.verticalHeader().setDefaultSectionSize(40)
+        self.queue_table.setShowGrid(False)
+        self.queue_table.cellDoubleClicked.connect(self._on_queue_row_double_clicked)
+
+        hdr = self.queue_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.Interactive)
+        hdr.setSectionResizeMode(2, QHeaderView.Fixed)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.Interactive)
+        self.queue_table.setColumnWidth(1, 140)
+        self.queue_table.setColumnWidth(2, 150)
+        self.queue_table.setColumnWidth(5, 210)
+
+        c_layout.addWidget(self.queue_table, 1)
+        hint = QLabel("提示：双击已完成的行可在资源管理器中定位该音乐文件。文件命名规则：歌名-歌手.格式")
+        hint.setObjectName("mutedLabel")
+        c_layout.addWidget(hint)
+        layout.addWidget(card, 1)
+        return page
+
+    def _build_log_drawer(self) -> QWidget:
+        wrap = QWidget()
+        layout = QVBoxLayout(wrap)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        top = QHBoxLayout()
+        self.log_toggle_btn = QPushButton("▸ 运行日志")
+        self.log_toggle_btn.setStyleSheet(
+            "border: none; background: transparent; color: #6B7280; font-size: 12px; padding: 2px 4px; text-align: left;"
+        )
+        self.log_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.log_toggle_btn.clicked.connect(self._toggle_log_drawer)
+        self.log_clear_btn = QPushButton("清空日志")
+        self.log_clear_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        self.log_clear_btn.setVisible(False)
+        self.log_clear_btn.clicked.connect(lambda: self.log_box.clear())
+        top.addWidget(self.log_toggle_btn)
+        top.addStretch()
+        top.addWidget(self.log_clear_btn)
+        layout.addLayout(top)
+
+        self.log_box = QPlainTextEdit()
+        self.log_box.setObjectName("logBox")
+        self.log_box.setReadOnly(True)
+        self.log_box.setMaximumBlockCount(1000)
+        self.log_box.setFixedHeight(125)
+        self.log_box.setVisible(False)
+        layout.addWidget(self.log_box)
+        return wrap
+
+    # ------------------------------------------------------------------
+    # Navigation, Logs, Settings Sync
+    # ------------------------------------------------------------------
+
+    def _switch_page(self, idx: int) -> None:
+        self.stack.setCurrentIndex(idx)
+        if 0 <= idx < len(self.nav_buttons):
+            self.nav_buttons[idx].setChecked(True)
+        if idx == 4:
+            self.settings_page.load_from_config()
+
+    def _toggle_log_drawer(self) -> None:
+        vis = not self.log_box.isVisible()
+        self.log_box.setVisible(vis)
+        self.log_clear_btn.setVisible(vis)
+        self.log_toggle_btn.setText("▾ 运行日志" if vis else "▸ 运行日志")
+
+    def _append_log(self, message: str) -> None:
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self.log_box.appendPlainText(f"[{ts}] {message}")
+
+    def _sync_quick_bar(self) -> None:
+        cfg = self.store.config
+        self.quick_quality.blockSignals(True)
+        idx = self.quick_quality.findData(cfg.quality)
+        if idx >= 0:
+            self.quick_quality.setCurrentIndex(idx)
+        self.quick_quality.blockSignals(False)
+
+        self.quick_concurrency.blockSignals(True)
+        self.quick_concurrency.setValue(cfg.concurrency)
+        self.quick_concurrency.blockSignals(False)
+
+        self.quick_dir_edit.setText(cfg.download_dir)
+
+    def _on_quick_quality_changed(self) -> None:
+        q = str(self.quick_quality.currentData() or "flac")
+        self.store.config.quality = q
+        self.store.save()
+        self.settings_page.load_from_config()
+        self._append_log(f"默认音质已切换为: {QUALITY_LABELS.get(q, q)}")
+
+    def _on_quick_concurrency_changed(self, value: int) -> None:
+        self.store.config.concurrency = value
+        self.store.save()
+        self.downloader.set_concurrency(value)
+        self.settings_page.load_from_config()
+        self._append_log(f"下载并发度已调整为: {value} 线程")
+
+    def _quick_pick_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择音乐下载目录", self.store.config.download_dir)
+        if chosen:
+            self.store.config.download_dir = chosen
+            self.store.save()
+            self._sync_quick_bar()
+            self.settings_page.load_from_config()
+            self._append_log(f"下载目录已更新为: {chosen}")
+
+    def _on_settings_saved(self) -> None:
+        self._sync_quick_bar()
+        self.downloader.set_concurrency(self.store.config.concurrency)
+        self._append_log(f"设置已保存 | API: {self.api.base_url} | 并发: {self.store.config.concurrency}")
+
+    # ------------------------------------------------------------------
+    # Startup & Account
+    # ------------------------------------------------------------------
+
+    def _startup_init(self):
+        self.api.ensure_device_registered()
+        if self.store.config.is_logged_in:
+            self.api.refresh_login_token()
+            self.api.fetch_user_profile()
+            return True
+        return False
+
+    def _on_startup_done(self, logged_in: object) -> None:
+        self._update_account_card()
+        if logged_in:
+            self._load_playlists()
+
+    def _update_account_card(self) -> None:
+        cfg = self.store.config
+        if cfg.is_logged_in:
+            user = cfg.user_info
+            vip = cfg.vip_info
+            nick = user.get("nickname") or f"用户 {cfg.cookies.get('userid')}"
+            self.acc_name_lbl.setText(nick)
+            self.acc_sub_lbl.setText(f"ID: {cfg.cookies.get('userid')}")
+
+            # Detect concept VIP status
+            is_vip = bool(vip.get("is_vip")) or (str(cfg.cookies.get("vip_type", "0")) not in ("", "0"))
+            busi = vip.get("busi_vip")
+            if not is_vip and isinstance(busi, list):
+                for b in busi:
+                    if isinstance(b, dict) and b.get("is_vip"):
+                        is_vip = True
+                        break
+            if is_vip:
+                self.vip_badge_lbl.setText("概念版 VIP")
+                self.vip_badge_lbl.setVisible(True)
+            else:
+                self.vip_badge_lbl.setVisible(False)
+
+            self.login_btn.setVisible(False)
+            self.acc_actions_widget.setVisible(True)
+            self.pl_hint_lbl.setText(f"已登录：{nick}")
+
+            pic_url = user.get("pic", "")
+            if pic_url:
+                self._run_bg(
+                    self.api.download_bytes,
+                    pic_url,
+                    on_result=self._on_avatar_loaded,
+                )
+        else:
+            self.acc_name_lbl.setText("未登录")
+            self.acc_sub_lbl.setText("扫码后可同步歌单")
+            self.vip_badge_lbl.setVisible(False)
+            self.avatar_lbl.clear()
+            self.avatar_lbl.setText("👤")
+            self.login_btn.setVisible(True)
+            self.acc_actions_widget.setVisible(False)
+            self.pl_hint_lbl.setText("请先在左下角扫码登录酷狗概念版账号")
+        if hasattr(self, "settings_page"):
+            self.settings_page.logout_btn.setVisible(cfg.is_logged_in)
+            self.settings_page.logout_btn.setEnabled(cfg.is_logged_in)
+
+    def _on_avatar_loaded(self, data: object) -> None:
+        if not data:
+            return
+        pix = QPixmap()
+        pix.loadFromData(bytes(data))  # type: ignore[arg-type]
+        if not pix.isNull():
+            self.avatar_lbl.setPixmap(_make_round_pixmap(pix, 40))
+
+    def _open_qr_login(self) -> None:
+        dlg = QRLoginDialog(self.api, self)
+        dlg.login_succeeded.connect(self._on_qr_login_succeeded)
+        dlg.exec()
+
+    def _on_qr_login_succeeded(self, info: dict) -> None:
+        self._append_log(f"扫码登录成功！UID: {info.get('userid')}")
+        self._last_auth_prompt_ts = 0.0
+        self._run_bg(self.api.fetch_user_profile, on_result=lambda _: (self._update_account_card(), self._load_playlists()))
+
+    def _on_auth_expired(self, reason: str) -> None:
+        """Debounced, thread-safe prompt when account login/token expires or fails auth."""
+        if self._auth_prompt_active:
+            return
+        now = time.monotonic()
+        if self._last_auth_prompt_ts > 0 and now - self._last_auth_prompt_ts < 10.0:
+            return
+
+        self._auth_prompt_active = True
+        try:
+            was_running_queue = False
+            st = self.downloader.stats()
+            if (st["active"] + st["pending"]) > 0 and not self.downloader.is_paused:
+                was_running_queue = True
+                self.downloader.pause()
+
+            msg = QMessageBox(self)
+            msg.setIcon(QMessageBox.Warning)
+            msg.setWindowTitle("登录状态已失效")
+            msg.setText("检测到酷狗账号权限异常或登录已失效")
+            msg.setInformativeText(f"原因：{reason}\n\n请重新扫码登录账号后再继续操作。")
+            relogin_btn = msg.addButton("重新扫码登录", QMessageBox.AcceptRole)
+            msg.addButton("暂不", QMessageBox.RejectRole)
+            msg.setDefaultButton(relogin_btn)
+            msg.exec()
+
+            if msg.clickedButton() is relogin_btn:
+                dlg = QRLoginDialog(self.api, self)
+                dlg.login_succeeded.connect(self._on_qr_login_succeeded)
+                if dlg.exec() == QMessageBox.Accepted or dlg.result() == 1:
+                    if was_running_queue:
+                        self.downloader.resume()
+                        self._append_log("重新登录成功，已自动恢复下载队列")
+        finally:
+            self._auth_prompt_active = False
+            self._last_auth_prompt_ts = time.monotonic()
+
+    def _refresh_account(self) -> None:
+        if not self.store.config.is_logged_in:
+            return
+        self.refresh_acc_btn.setEnabled(False)
+        self._run_bg(
+            lambda: (self.api.refresh_login_token(), self.api.fetch_user_profile()),
+            on_result=lambda _: (self._update_account_card(), self._load_playlists()),
+            on_finished=lambda: self.refresh_acc_btn.setEnabled(True),
+        )
+
+    def _on_logout(self) -> None:
+        self._pl_load_gen += 1
+        self._playlist_cache.clear()
+        self.api.logout()
+        self._playlists.clear()
+        self.playlist_list.clear()
+        self.pl_track_panel.set_tracks([])
+        self.pl_name_lbl.setText("请先扫码登录酷狗账号")
+        self._update_account_card()
+        self.settings_page.load_from_config()
+        self._append_log("已退出登录并清除本地账号凭证")
+
+    # ------------------------------------------------------------------
+    # Playlists
+    # ------------------------------------------------------------------
+
+    def _load_playlists(self) -> None:
+        if not self.store.config.is_logged_in:
+            self._open_qr_login()
+            return
+        self._playlist_cache.clear()
+        self.pl_refresh_btn.setEnabled(False)
+        self.pl_hint_lbl.setText("正在获取歌单列表...")
+        self._run_bg(
+            self.api.get_user_playlists,
+            on_result=self._on_playlists_loaded,
+            on_error=lambda e: (self.pl_hint_lbl.setText(f"获取歌单失败：{e}"), self._append_log(f"获取歌单失败: {e}")),
+            on_finished=lambda: self.pl_refresh_btn.setEnabled(True),
+        )
+
+    def _on_playlists_loaded(self, playlists: object) -> None:
+        self._playlists = list(playlists)  # type: ignore[arg-type]
+        self.playlist_list.clear()
+        for pl in self._playlists:
+            tag = "♥ " if pl.is_default else ("自建 · " if pl.is_created else "收藏 · ")
+            item = QListWidgetItem(f"{tag}{pl.name}\n   {pl.count} 首")
+            self.playlist_list.addItem(item)
+        self.pl_hint_lbl.setText(f"共获取到 {len(self._playlists)} 个歌单")
+        if self._playlists:
+            self.playlist_list.setCurrentRow(0)
+
+    def _on_playlist_selected(self, row: int) -> None:
+        if row < 0 or row >= len(self._playlists):
+            return
+        pl = self._playlists[row]
+        self._current_playlist = pl
+        self._pl_load_gen += 1
+        gen = self._pl_load_gen
+        self.pl_filter_edit.clear()
+
+        cache_key = pl.global_collection_id or pl.listid
+        cached = self._playlist_cache.get(cache_key)
+        if cached is not None:
+            self.pl_name_lbl.setText(f"{pl.name}（共 {len(cached)} 首）")
+            self.pl_track_panel.set_tracks(cached, default_checked=False)
+            return
+
+        self.pl_name_lbl.setText(f"{pl.name}（加载中...）")
+        self.pl_track_panel.set_tracks([])
+
+        self._run_bg(
+            self.api.get_playlist_tracks,
+            pl,
+            on_result=lambda tracks, p=pl, g=gen: self._on_playlist_tracks_loaded(p, g, tracks),
+            on_error=lambda e, p=pl, g=gen: self._on_playlist_load_error(p, g, e),
+        )
+
+    def _on_playlist_tracks_loaded(self, pl: Playlist, gen: int, tracks: object) -> None:
+        if gen != self._pl_load_gen or self._current_playlist is not pl:
+            return
+        tr_list = list(tracks)  # type: ignore[arg-type]
+        cache_key = pl.global_collection_id or pl.listid
+        self._playlist_cache[cache_key] = tr_list
+        self.pl_name_lbl.setText(f"{pl.name}（共 {len(tr_list)} 首）")
+        self.pl_track_panel.set_tracks(tr_list, default_checked=False)
+
+    def _on_playlist_load_error(self, pl: Playlist, gen: int, err: str) -> None:
+        if gen != self._pl_load_gen or self._current_playlist is not pl:
+            return
+        self.pl_name_lbl.setText(f"{pl.name}（加载失败）")
+        self._append_log(f"加载歌单 [{pl.name}] 失败: {err}")
+
+    def _enqueue_playlist_tracks(self, tracks: List[Track]) -> None:
+        self._enqueue_tracks(tracks, subfolder="")
+
+    # ------------------------------------------------------------------
+    # Song Search
+    # ------------------------------------------------------------------
+
+    def _search_songs(self, page: int = 1) -> None:
+        kw = self.song_search_edit.text().strip()
+        if not kw:
+            return
+        if page < 1:
+            return
+        self._song_keyword = kw
+        self._song_page = page
+        self.song_search_btn.setEnabled(False)
+        self.song_status_lbl.setText(f"正在搜索「{kw}」第 {page} 页...")
+
+        self._run_bg(
+            self.api.search_songs,
+            kw,
+            page,
+            30,
+            on_result=self._on_songs_searched,
+            on_error=lambda e: (self.song_status_lbl.setText(f"搜索失败：{e}"), self._append_log(f"搜索歌曲失败: {e}")),
+            on_finished=lambda: self.song_search_btn.setEnabled(True),
+        )
+
+    def _on_songs_searched(self, payload: object) -> None:
+        tracks, total = payload  # type: ignore[misc]
+        self._song_total = int(total or 0)
+        self.song_track_panel.set_tracks(tracks, default_checked=False)
+        self.song_status_lbl.setText(f"「{self._song_keyword}」共找到约 {self._song_total} 首歌曲")
+        self._update_song_pagination()
+
+    def _update_song_pagination(self) -> None:
+        total_pages = max(1, math.ceil(self._song_total / 30)) if self._song_total > 0 else 0
+        self.song_page_lbl.setText(f"第 {self._song_page if total_pages else 0} / {total_pages} 页")
+        self.song_prev_btn.setEnabled(self._song_page > 1 and total_pages > 0)
+        self.song_next_btn.setEnabled(self._song_page < total_pages)
+
+    # ------------------------------------------------------------------
+    # Album Search
+    # ------------------------------------------------------------------
+
+    def _search_albums(self, page: int = 1) -> None:
+        kw = self.album_search_edit.text().strip()
+        if not kw or page < 1:
+            return
+        self._album_keyword = kw
+        self._album_page = page
+        self.album_search_btn.setEnabled(False)
+        self.album_status_lbl.setText(f"正在搜索专辑「{kw}」...")
+
+        self._run_bg(
+            self.api.search_albums,
+            kw,
+            page,
+            20,
+            on_result=self._on_albums_searched,
+            on_error=lambda e: (self.album_status_lbl.setText(f"搜索失败：{e}"), self._append_log(f"搜索专辑失败: {e}")),
+            on_finished=lambda: self.album_search_btn.setEnabled(True),
+        )
+
+    def _on_albums_searched(self, payload: object) -> None:
+        albums, total = payload  # type: ignore[misc]
+        self._albums = list(albums)
+        self._album_total = int(total or 0)
+        self.album_list.clear()
+        for al in self._albums:
+            date_str = al.publish_date[:10] if al.publish_date else "未知日期"
+            self.album_list.addItem(f"{al.name}\n   {al.artist} · {date_str} · {al.song_count} 首")
+        self.album_status_lbl.setText(f"「{self._album_keyword}」共找到约 {self._album_total} 张专辑")
+        self._update_album_pagination()
+        if self._albums:
+            self.album_list.setCurrentRow(0)
+
+    def _update_album_pagination(self) -> None:
+        total_pages = max(1, math.ceil(self._album_total / 20)) if self._album_total > 0 else 0
+        self.album_page_lbl.setText(f"{self._album_page if total_pages else 0} / {total_pages}")
+        self.album_prev_btn.setEnabled(self._album_page > 1 and total_pages > 0)
+        self.album_next_btn.setEnabled(self._album_page < total_pages)
+
+    def _on_album_selected(self, row: int) -> None:
+        if row < 0 or row >= len(self._albums):
+            return
+        al = self._albums[row]
+        self._current_album = al
+        self.album_name_lbl.setText(f"{al.name}（加载中...）")
+        self.album_meta_lbl.setText(f"{al.artist} · {al.publish_date}")
+        self.dl_whole_album_btn.setEnabled(False)
+        self.album_track_panel.set_tracks([])
+        self.album_cover_lbl.clear()
+        self.album_cover_lbl.setText("💿")
+
+        self._run_bg(
+            self.api.get_album_tracks,
+            al.album_id,
+            al,
+            on_result=lambda payload, orig=al: self._on_album_tracks_loaded(orig, payload),
+            on_error=lambda e, orig=al: (
+                self.album_name_lbl.setText(f"{orig.name}（加载失败）"),
+                self._append_log(f"加载专辑 [{orig.name}] 失败: {e}"),
+            ),
+        )
+
+    def _on_album_tracks_loaded(self, orig: Album, payload: object) -> None:
+        if self._current_album is not orig:
+            return
+        album_obj, tracks = payload  # type: ignore[misc]
+        self._current_album = album_obj
+        self.album_name_lbl.setText(album_obj.name)
+        meta_parts = [p for p in (album_obj.artist, album_obj.publish_date[:10] if album_obj.publish_date else "", album_obj.company, album_obj.language, f"共 {len(tracks)} 首") if p]
+        self.album_meta_lbl.setText(" · ".join(meta_parts))
+        self.album_track_panel.set_tracks(tracks, default_checked=True)
+        self.dl_whole_album_btn.setEnabled(len(tracks) > 0)
+
+        if album_obj.cover_url:
+            self._run_bg(
+                self.api.download_bytes,
+                album_obj.cover_url,
+                on_result=lambda raw, cur=album_obj: self._on_album_cover_loaded(cur, raw),
+            )
+
+    def _on_album_cover_loaded(self, album_obj: Album, data: object) -> None:
+        if self._current_album is not album_obj or not data:
+            return
+        pix = QPixmap()
+        pix.loadFromData(bytes(data))  # type: ignore[arg-type]
+        if not pix.isNull():
+            self.album_cover_lbl.setPixmap(pix.scaled(72, 72, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+
+    def _download_current_album(self) -> None:
+        if not self._current_album:
+            return
+        tracks = list(self.album_track_panel._all_tracks)
+        if tracks:
+            self._enqueue_album_tracks(tracks)
+
+    def _enqueue_album_tracks(self, tracks: List[Track]) -> None:
+        subfolder = ""
+        if self.store.config.album_subfolder and self._current_album:
+            subfolder = f"{self._current_album.name}-{self._current_album.artist}"
+        self._enqueue_tracks(tracks, subfolder=subfolder)
+
+    # ------------------------------------------------------------------
+    # Download Queue Integration
+    # ------------------------------------------------------------------
+
+    def _enqueue_tracks(self, tracks: List[Track], subfolder: str = "") -> None:
+        if not tracks:
+            return
+        added, skipped_local, skipped_dup = self.downloader.add_tracks(
+            tracks,
+            quality=self.store.config.quality,
+            output_dir=self.store.config.download_dir,
+            subfolder_name=subfolder,
+        )
+        if added > 0 or skipped_local > 0:
+            self._switch_page(3)
+        elif skipped_dup > 0:
+            QMessageBox.information(
+                self,
+                "已跳过重复歌曲",
+                f"所选歌曲均已在下载队列中，共跳过 {skipped_dup} 首重复歌曲。",
+            )
+
+    def _on_task_added(self, task: object) -> None:
+        t: DownloadTask = task  # type: ignore[assignment]
+        row = self.queue_table.rowCount()
+        self.queue_table.insertRow(row)
+        self._task_rows[t.task_id] = row
+
+        title_it = QTableWidgetItem(t.track.title)
+        title_it.setData(Qt.UserRole, t.task_id)
+        self.queue_table.setItem(row, 0, title_it)
+        self.queue_table.setItem(row, 1, QTableWidgetItem(t.track.artist))
+
+        pbar = QProgressBar()
+        pbar.setRange(0, 100)
+        pbar.setValue(t.progress)
+        self.queue_table.setCellWidget(row, 2, pbar)
+
+        spd_it = QTableWidgetItem("-")
+        spd_it.setTextAlignment(Qt.AlignCenter)
+        self.queue_table.setItem(row, 3, spd_it)
+
+        st_it = QTableWidgetItem(t.status)
+        st_it.setTextAlignment(Qt.AlignCenter)
+        self.queue_table.setItem(row, 4, st_it)
+
+        msg_it = QTableWidgetItem(t.message)
+        msg_it.setToolTip(t.message)
+        self.queue_table.setItem(row, 5, msg_it)
+
+    def _on_task_updated(self, task: object) -> None:
+        t: DownloadTask = task  # type: ignore[assignment]
+        row = self._task_rows.get(t.task_id)
+        if row is None or row >= self.queue_table.rowCount():
+            return
+
+        pbar = self.queue_table.cellWidget(row, 2)
+        if isinstance(pbar, QProgressBar):
+            pbar.setValue(t.progress)
+
+        spd_it = self.queue_table.item(row, 3)
+        if spd_it:
+            spd_it.setText(_format_speed(t.speed_bps) if t.status == "下载中" else "-")
+
+        st_it = self.queue_table.item(row, 4)
+        if st_it:
+            st_it.setText(t.status)
+            color_map = {
+                "已完成": "#059669",
+                "已跳过": "#D97706",
+                "失败": "#DC2626",
+                "已取消": "#9CA3AF",
+                "下载中": "#0066FF",
+                "写入标签": "#7C3AED",
+            }
+            st_it.setForeground(QColor(color_map.get(t.status, "#4B5563")))
+
+        msg_it = self.queue_table.item(row, 5)
+        if msg_it:
+            msg_it.setText(t.message)
+            tip = f"{t.message}\n{t.file_path}" if t.file_path else t.message
+            msg_it.setToolTip(tip)
+
+    def _on_queue_changed(self) -> None:
+        st = self.downloader.stats()
+        for k, lbl in self.stat_labels.items():
+            lbl.setText(str(st.get(k, 0)))
+
+        busy = st["pending"] + st["active"]
+        self.nav_buttons[3].setText(f"下载队列 ({busy})" if busy > 0 else "下载队列")
+        self.pause_btn.setText("继续队列" if self.downloader.is_paused else "暂停队列")
+
+    def _toggle_pause(self) -> None:
+        if self.downloader.is_paused:
+            self.downloader.resume()
+        else:
+            self.downloader.pause()
+
+    def _clear_finished_tasks(self) -> None:
+        self.downloader.clear_finished()
+        self.queue_table.setRowCount(0)
+        self._task_rows.clear()
+        for t in self.downloader.tasks:
+            self._on_task_added(t)
+            self._on_task_updated(t)
+        self._on_queue_changed()
+
+    def _on_queue_row_double_clicked(self, row: int, _col: int) -> None:
+        it = self.queue_table.item(row, 0)
+        if not it:
+            return
+        tid = it.data(Qt.UserRole)
+        for t in self.downloader.tasks:
+            if t.task_id == tid and t.file_path:
+                _open_folder(t.output_dir, select_file=t.file_path)
+                break
+
+    def closeEvent(self, event) -> None:
+        self.downloader.shutdown()
+        super().closeEvent(event)
