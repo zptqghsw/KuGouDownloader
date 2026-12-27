@@ -52,8 +52,10 @@ from app.models import (
     QUALITY_OPTIONS,
     Track,
     VIPER_QUALITIES,
+    song_identity_key,
 )
 from app.ui.qr_dialog import QRLoginDialog
+from app.ui.replace_quality_dialog import QualityReplaceDialog
 from app.ui.settings_dialog import SettingsPage
 from app.ui.workers import FunctionWorker
 
@@ -129,17 +131,28 @@ def plan_favorite_add(
     target_tracks: List[Track],
     fav_tracks: List[Track],
 ) -> Tuple[List[Track], int]:
-    """Return (tracks_to_add, already_liked_count), deduplicated by lowercase hash."""
-    existing_hashes = {t.hash.lower() for t in fav_tracks if t.hash}
-    seen: set[str] = set()
+    """Return (tracks_to_add, already_liked_count).
+
+    Treats tracks as identical when either lowercase hash or normalized (title, artist)
+    matches, ignoring album differences.
+    """
+    existing_hashes = {(t.hash or "").strip().lower() for t in fav_tracks if t.hash}
+    existing_keys = {k for t in fav_tracks if (k := song_identity_key(t))[0]}
+    seen_hashes: set[str] = set()
+    seen_keys: set[Tuple[str, str]] = set()
     to_add: List[Track] = []
     already_liked = 0
     for tr in target_tracks:
-        h = (tr.hash or "").lower()
-        if not h or h in seen:
+        h = (tr.hash or "").strip().lower()
+        if not h:
             continue
-        seen.add(h)
-        if h in existing_hashes:
+        key = song_identity_key(tr)
+        if h in seen_hashes or (key[0] and key in seen_keys):
+            continue
+        seen_hashes.add(h)
+        if key[0]:
+            seen_keys.add(key)
+        if h in existing_hashes or (key[0] and key in existing_keys):
             already_liked += 1
         else:
             to_add.append(tr)
@@ -152,14 +165,19 @@ def plan_favorite_remove(
 ) -> Tuple[List[int], int, int]:
     """Return (fileids_to_remove, not_in_fav_count, missing_fileid_count).
 
-    Matches target tracks against '我喜欢' tracks by lowercase hash so unliking works
-    even when browsing another playlist whose entries carry different fileids.
+    Matches target tracks against '我喜欢' by exact lowercase hash first (so removing one
+    specific quality version inside '我喜欢' does not delete another version), then falls
+    back to normalized (title, artist) ignoring album differences.
     """
     fav_by_hash: Dict[str, List[Track]] = {}
+    fav_by_key: Dict[Tuple[str, str], List[Track]] = {}
     for ft in fav_tracks:
-        h = (ft.hash or "").lower()
+        h = (ft.hash or "").strip().lower()
         if h:
             fav_by_hash.setdefault(h, []).append(ft)
+        key = song_identity_key(ft)
+        if key[0]:
+            fav_by_key.setdefault(key, []).append(ft)
 
     seen_hashes: set[str] = set()
     seen_fileids: set[int] = set()
@@ -168,11 +186,14 @@ def plan_favorite_remove(
     missing_fileid = 0
 
     for tr in target_tracks:
-        h = (tr.hash or "").lower()
+        h = (tr.hash or "").strip().lower()
         if not h or h in seen_hashes:
             continue
         seen_hashes.add(h)
         matches = fav_by_hash.get(h)
+        if not matches:
+            key = song_identity_key(tr)
+            matches = fav_by_key.get(key) if key[0] else None
         if not matches:
             not_in_fav += 1
             continue
@@ -227,9 +248,10 @@ def _open_folder(path: str, select_file: Optional[str] = None) -> None:
 
 
 class TrackTablePanel(QWidget):
-    """Reusable table of Track items with checkboxes, filtering, streaming append, and full-list selection."""
+    """Reusable table of Track items with checkboxes, favorite hearts, filtering, and full-list selection."""
 
     download_requested = Signal(list)  # List[Track]
+    favorite_toggle_requested = Signal(object, bool)  # (Track, add_to_fav)
     selection_changed = Signal()
 
     def __init__(self, show_track_no: bool = False, parent: Optional[QWidget] = None) -> None:
@@ -238,6 +260,8 @@ class TrackTablePanel(QWidget):
         self._all_tracks: List[Track] = []
         self._visible_tracks: List[Track] = []
         self._checked_indices: set[int] = set()
+        self._favorite_hashes: set[str] = set()
+        self._favorite_keys: set[Tuple[str, str]] = set()
         self._auto_check_new: bool = False
         self._filter_keyword: str = ""
         self._filter_artist: str = "all"
@@ -278,13 +302,16 @@ class TrackTablePanel(QWidget):
         bar.addWidget(self.download_sel_btn)
         layout.addLayout(bar)
 
-        # Table
-        self.table = QTableWidget(0, 6)
-        headers = ["选择", "歌名", "歌手", "专辑", "最高音质", "时长"]
+        # Table: 0=select/no, 1=favorite heart, 2=title, 3=artist, 4=album, 5=quality, 6=duration
+        self.table = QTableWidget(0, 7)
+        headers = ["选择", "喜欢", "歌名", "歌手", "专辑", "最高音质", "时长"]
         if self._show_track_no:
             headers[0] = "序号"
         self.table.setHorizontalHeaderLabels(headers)
-        q_hdr = self.table.horizontalHeaderItem(4)
+        fav_hdr = self.table.horizontalHeaderItem(1)
+        if fav_hdr is not None:
+            fav_hdr.setToolTip("点击红心可单首喜欢或取消喜欢")
+        q_hdr = self.table.horizontalHeaderItem(5)
         if q_hdr is not None:
             q_hdr.setToolTip("歌曲在酷狗上的最高可用音质；若低于所选音质则自动按歌曲最高音质下载，否则按所选音质下载")
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -296,16 +323,19 @@ class TrackTablePanel(QWidget):
 
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.Fixed)
-        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
-        hdr.setSectionResizeMode(2, QHeaderView.Interactive)
+        hdr.setSectionResizeMode(1, QHeaderView.Fixed)
+        hdr.setSectionResizeMode(2, QHeaderView.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.Interactive)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.Interactive)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeToContents)
         self.table.setColumnWidth(0, 72 if self._show_track_no else 46)
-        self.table.setColumnWidth(2, 160)
-        self.table.setColumnWidth(3, 180)
+        self.table.setColumnWidth(1, 46)
+        self.table.setColumnWidth(3, 160)
+        self.table.setColumnWidth(4, 180)
 
         self.table.itemChanged.connect(self._on_item_changed)
+        self.table.cellClicked.connect(self._on_cell_clicked)
         self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
         layout.addWidget(self.table, 1)
 
@@ -380,6 +410,53 @@ class TrackTablePanel(QWidget):
         self._append_rows_to_table(0, len(self._visible_tracks))
         self._update_sel_label()
 
+    def set_favorite_hashes(
+        self,
+        fav_hashes: set[str],
+        fav_keys: Optional[set[Tuple[str, str]]] = None,
+    ) -> None:
+        """Update heart indicators in place across all visible rows."""
+        self._favorite_hashes = {h.strip().lower() for h in fav_hashes if h}
+        self._favorite_keys = {k for k in (fav_keys or set()) if k[0]}
+        if self.table.rowCount() == 0:
+            return
+        prev_updating = self._updating
+        self._updating = True
+        self.table.setUpdatesEnabled(False)
+        try:
+            for row, tr in enumerate(self._visible_tracks):
+                if row < self.table.rowCount():
+                    self._update_heart_cell(row, tr)
+        finally:
+            self.table.setUpdatesEnabled(True)
+            self._updating = prev_updating
+
+    def _is_track_liked(self, tr: Track) -> bool:
+        if (tr.hash or "").strip().lower() in self._favorite_hashes:
+            return True
+        key = song_identity_key(tr)
+        return bool(key[0] and key in self._favorite_keys)
+
+    def _update_heart_cell(self, row: int, tr: Track) -> None:
+        liked = self._is_track_liked(tr)
+        item = self.table.item(row, 1)
+        if item is None:
+            item = QTableWidgetItem()
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            item.setTextAlignment(Qt.AlignCenter)
+            f = item.font()
+            f.setPointSize(13)
+            item.setFont(f)
+            self.table.setItem(row, 1, item)
+        if liked:
+            item.setText("♥")
+            item.setForeground(QColor("#E11D48"))
+            item.setToolTip("已在「我喜欢」中，点击取消喜欢")
+        else:
+            item.setText("♡")
+            item.setForeground(QColor("#9CA3AF"))
+            item.setToolTip("点击添加到「我喜欢」")
+
     def _append_rows_to_table(self, start: int, end: int) -> None:
         if end <= start:
             return
@@ -398,17 +475,19 @@ class TrackTablePanel(QWidget):
                 chk_item.setTextAlignment(Qt.AlignCenter)
                 self.table.setItem(row, 0, chk_item)
 
+                self._update_heart_cell(row, tr)
+
                 title_item = QTableWidgetItem(tr.title)
                 title_item.setToolTip(f"{tr.title} - {tr.artist}")
-                self.table.setItem(row, 1, title_item)
+                self.table.setItem(row, 2, title_item)
 
                 artist_item = QTableWidgetItem(tr.artist)
                 artist_item.setToolTip(tr.artist)
-                self.table.setItem(row, 2, artist_item)
+                self.table.setItem(row, 3, artist_item)
 
                 album_item = QTableWidgetItem(tr.album or "-")
                 album_item.setToolTip(tr.album or "")
-                self.table.setItem(row, 3, album_item)
+                self.table.setItem(row, 4, album_item)
 
                 badge = tr.max_quality_badge
                 q_item = QTableWidgetItem(badge)
@@ -423,12 +502,12 @@ class TrackTablePanel(QWidget):
                     q_item.setForeground(QColor("#059669"))
                 else:
                     q_item.setForeground(QColor("#6B7280"))
-                self.table.setItem(row, 4, q_item)
+                self.table.setItem(row, 5, q_item)
 
                 dur_item = QTableWidgetItem(tr.duration_text)
                 dur_item.setTextAlignment(Qt.AlignCenter)
                 dur_item.setForeground(QColor("#6B7280"))
-                self.table.setItem(row, 5, dur_item)
+                self.table.setItem(row, 6, dur_item)
 
                 if is_checked:
                     self._apply_row_checked_style(row, True)
@@ -455,8 +534,15 @@ class TrackTablePanel(QWidget):
             self._updating = False
             self._update_sel_label()
 
+    def _on_cell_clicked(self, row: int, col: int) -> None:
+        if col != 1 or self._updating:
+            return
+        if 0 <= row < len(self._visible_tracks):
+            tr = self._visible_tracks[row]
+            self.favorite_toggle_requested.emit(tr, not self._is_track_liked(tr))
+
     def _on_row_double_clicked(self, row: int, col: int) -> None:
-        if col == 0:
+        if col in (0, 1):
             return
         chk = self.table.item(row, 0)
         if chk is not None:
@@ -574,6 +660,9 @@ class MainWindow(QMainWindow):
         self._current_album: Optional[Album] = None
         self._task_rows: Dict[str, int] = {}
         self._fav_op_busy = False
+        self._fav_hashes: set[str] = set()
+        self._fav_keys: set[Tuple[str, str]] = set()
+        self._pending_heart_ops: Dict[str, Tuple[bool, Tuple[str, str]]] = {}  # hash_lower -> (desired, key)
 
         self._build_ui()
         self._sync_quick_bar()
@@ -864,8 +953,13 @@ class MainWindow(QMainWindow):
         self.pl_fav_del_btn.setEnabled(False)
         self.pl_fav_del_btn.setToolTip("批量从「我喜欢」移除（有勾选时操作所选歌曲，否则操作当前筛选结果）")
         self.pl_fav_del_btn.clicked.connect(lambda: self._on_playlist_favorite_clicked(add=False))
+        self.pl_upgrade_btn = QPushButton("替换高音质")
+        self.pl_upgrade_btn.setEnabled(False)
+        self.pl_upgrade_btn.setToolTip("搜索同名更高音质版本，将老版本取消喜欢并将新版本设为喜欢")
+        self.pl_upgrade_btn.clicked.connect(self._on_playlist_upgrade_clicked)
         info_row.addWidget(self.pl_name_lbl, 1)
         info_row.addWidget(self.pl_filter_count_lbl)
+        info_row.addWidget(self.pl_upgrade_btn)
         info_row.addWidget(self.pl_fav_add_btn)
         info_row.addWidget(self.pl_fav_del_btn)
         right_layout.addLayout(info_row)
@@ -904,6 +998,7 @@ class MainWindow(QMainWindow):
 
         self.pl_track_panel = TrackTablePanel(show_track_no=False)
         self.pl_track_panel.download_requested.connect(self._enqueue_playlist_tracks)
+        self.pl_track_panel.favorite_toggle_requested.connect(self._on_single_favorite_toggle)
         self.pl_track_panel.selection_changed.connect(self._update_pl_favorite_buttons)
         right_layout.addWidget(self.pl_track_panel, 1)
 
@@ -923,10 +1018,25 @@ class MainWindow(QMainWindow):
         title.setObjectName("pageTitle")
         self.song_status_lbl = QLabel("输入歌名或歌手关键词进行搜索")
         self.song_status_lbl.setObjectName("mutedLabel")
+        self.song_fav_add_btn = QPushButton("批量喜欢")
+        self.song_fav_add_btn.setEnabled(False)
+        self.song_fav_add_btn.setToolTip("批量添加到「我喜欢」（有勾选时操作所选歌曲，否则操作当前搜索结果）")
+        self.song_fav_add_btn.clicked.connect(
+            lambda: self._on_panel_favorite_clicked(self.song_track_panel, add=True, source_label="搜索结果")
+        )
+        self.song_fav_del_btn = QPushButton("取消喜欢")
+        self.song_fav_del_btn.setObjectName("dangerBtn")
+        self.song_fav_del_btn.setEnabled(False)
+        self.song_fav_del_btn.setToolTip("批量从「我喜欢」移除（有勾选时操作所选歌曲，否则操作当前搜索结果）")
+        self.song_fav_del_btn.clicked.connect(
+            lambda: self._on_panel_favorite_clicked(self.song_track_panel, add=False, source_label="搜索结果")
+        )
         head.addWidget(title)
         head.addSpacing(8)
         head.addWidget(self.song_status_lbl)
         head.addStretch()
+        head.addWidget(self.song_fav_add_btn)
+        head.addWidget(self.song_fav_del_btn)
         layout.addLayout(head)
 
         card = QFrame()
@@ -949,6 +1059,8 @@ class MainWindow(QMainWindow):
 
         self.song_track_panel = TrackTablePanel(show_track_no=False)
         self.song_track_panel.download_requested.connect(self._enqueue_tracks)
+        self.song_track_panel.favorite_toggle_requested.connect(self._on_single_favorite_toggle)
+        self.song_track_panel.selection_changed.connect(self._update_pl_favorite_buttons)
         card_layout.addWidget(self.song_track_panel, 1)
 
         # Pagination
@@ -981,10 +1093,25 @@ class MainWindow(QMainWindow):
         title.setObjectName("pageTitle")
         self.album_status_lbl = QLabel("搜索专辑后可预览曲目或一键下载整张专辑")
         self.album_status_lbl.setObjectName("mutedLabel")
+        self.album_fav_add_btn = QPushButton("批量喜欢")
+        self.album_fav_add_btn.setEnabled(False)
+        self.album_fav_add_btn.setToolTip("批量添加到「我喜欢」（有勾选时操作所选歌曲，否则操作当前专辑曲目）")
+        self.album_fav_add_btn.clicked.connect(
+            lambda: self._on_panel_favorite_clicked(self.album_track_panel, add=True, source_label="专辑曲目")
+        )
+        self.album_fav_del_btn = QPushButton("取消喜欢")
+        self.album_fav_del_btn.setObjectName("dangerBtn")
+        self.album_fav_del_btn.setEnabled(False)
+        self.album_fav_del_btn.setToolTip("批量从「我喜欢」移除（有勾选时操作所选歌曲，否则操作当前专辑曲目）")
+        self.album_fav_del_btn.clicked.connect(
+            lambda: self._on_panel_favorite_clicked(self.album_track_panel, add=False, source_label="专辑曲目")
+        )
         head.addWidget(title)
         head.addSpacing(8)
         head.addWidget(self.album_status_lbl)
         head.addStretch()
+        head.addWidget(self.album_fav_add_btn)
+        head.addWidget(self.album_fav_del_btn)
         layout.addLayout(head)
 
         s_card = QFrame()
@@ -1066,6 +1193,8 @@ class MainWindow(QMainWindow):
 
         self.album_track_panel = TrackTablePanel(show_track_no=True)
         self.album_track_panel.download_requested.connect(self._enqueue_album_tracks)
+        self.album_track_panel.favorite_toggle_requested.connect(self._on_single_favorite_toggle)
+        self.album_track_panel.selection_changed.connect(self._update_pl_favorite_buttons)
         right_layout.addWidget(self.album_track_panel, 1)
         splitter.addWidget(right_card)
 
@@ -1391,6 +1520,10 @@ class MainWindow(QMainWindow):
     def _on_logout(self) -> None:
         self._pl_load_gen += 1
         self._playlist_cache.clear()
+        self._fav_hashes.clear()
+        self._fav_keys.clear()
+        self._pending_heart_ops.clear()
+        self._sync_favorite_hearts()
         self.api.logout()
         self._playlists.clear()
         self.playlist_list.clear()
@@ -1424,7 +1557,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _format_playlist_item_text(pl: Playlist) -> str:
-        tag = "♥ " if pl.is_default else ("自建 · " if pl.is_created else "收藏 · ")
+        tag = "♥ " if (pl.is_created and pl.name == "我喜欢") else ("自建 · " if pl.is_created else "收藏 · ")
         return f"{tag}{pl.name}\n   {pl.count} 首"
 
     def _update_playlist_item_count(self, pl: Playlist, new_count: int) -> None:
@@ -1487,6 +1620,8 @@ class MainWindow(QMainWindow):
         tr_list = list(tracks)  # type: ignore[arg-type]
         cache_key = pl.global_collection_id or pl.listid
         self._playlist_cache[cache_key] = tr_list
+        if self._is_same_playlist(pl, self._get_favorite_playlist()):
+            self._sync_favorite_hearts_from_tracks(tr_list)
         self.pl_name_lbl.setText(f"{pl.name}（共 {len(tr_list)} 首）")
         self._refresh_playlist_filter_options(tr_list, reset_selection=True)
         self.pl_track_panel.set_tracks(tr_list, default_checked=False)
@@ -1551,32 +1686,233 @@ class MainWindow(QMainWindow):
         self._apply_playlist_filters()
 
     def _get_favorite_playlist(self) -> Optional[Playlist]:
+        # Prefer created "我喜欢" over legacy is_def=1 playlists such as "默认收藏".
         for pl in self._playlists:
-            if pl.is_default:
+            if pl.is_created and pl.name == "我喜欢":
+                return pl
+        for pl in self._playlists:
+            if pl.is_created and pl.is_default and pl.name != "默认收藏":
                 return pl
         for pl in self._playlists:
             if pl.name == "我喜欢":
                 return pl
+        for pl in self._playlists:
+            if pl.is_created and pl.is_default:
+                return pl
         return None
+
+    @staticmethod
+    def _is_same_playlist(a: Optional[Playlist], b: Optional[Playlist]) -> bool:
+        if a is None or b is None:
+            return False
+        if a is b:
+            return True
+        if a.listid and b.listid and a.listid == b.listid:
+            return True
+        return bool(a.global_collection_id and b.global_collection_id and a.global_collection_id == b.global_collection_id)
+
+    def _all_track_panels(self) -> List[TrackTablePanel]:
+        panels: List[TrackTablePanel] = []
+        for attr in ("pl_track_panel", "song_track_panel", "album_track_panel"):
+            p = getattr(self, attr, None)
+            if isinstance(p, TrackTablePanel):
+                panels.append(p)
+        return panels
+
+    def _sync_favorite_hearts(self) -> None:
+        for panel in self._all_track_panels():
+            panel.set_favorite_hashes(self._fav_hashes, self._fav_keys)
+
+    def _sync_favorite_hearts_from_tracks(self, fav_tracks: List[Track]) -> None:
+        hashes = {(t.hash or "").strip().lower() for t in fav_tracks if t.hash}
+        keys = {k for t in fav_tracks if (k := song_identity_key(t))[0]}
+        for h, (desired, op_key) in self._pending_heart_ops.items():
+            if desired:
+                hashes.add(h)
+                if op_key[0]:
+                    keys.add(op_key)
+            else:
+                hashes.discard(h)
+                if op_key[0]:
+                    keys.discard(op_key)
+        self._fav_hashes = hashes
+        self._fav_keys = keys
+        self._sync_favorite_hearts()
+
+    def _refresh_fav_playlist_view(self, fav_pl: Playlist, new_fav_tracks: List[Track]) -> None:
+        """Update playlist table once without redundant full+filtered double rendering."""
+        self.pl_name_lbl.setText(f"{fav_pl.name}（共 {len(new_fav_tracks)} 首）")
+        self._refresh_playlist_filter_options(new_fav_tracks, reset_selection=False)
+        if self.pl_track_panel.is_filtered:
+            self.pl_track_panel._all_tracks = list(new_fav_tracks)
+            self._apply_playlist_filters()
+        else:
+            self.pl_track_panel.set_tracks(new_fav_tracks, default_checked=False)
+
+    def _update_single_panel_fav_buttons(
+        self,
+        panel: TrackTablePanel,
+        add_btn: Optional[QPushButton],
+        del_btn: Optional[QPushButton],
+        source_label: str,
+    ) -> None:
+        if add_btn is None or del_btn is None:
+            return
+        sel = len(panel.get_selected_tracks())
+        vis = panel.visible_count
+        enabled = vis > 0 and not self._fav_op_busy
+        add_btn.setEnabled(enabled)
+        del_btn.setEnabled(enabled)
+        if sel > 0:
+            scope = f"已勾选的 {sel} 首歌曲"
+        elif panel.is_filtered:
+            scope = f"当前筛选出的 {vis} 首歌曲"
+        else:
+            scope = f"当前{source_label}的 {vis} 首歌曲"
+        add_btn.setToolTip(f"批量添加到「我喜欢」（目标：{scope}）")
+        del_btn.setToolTip(f"批量从「我喜欢」移除（目标：{scope}）")
 
     def _update_pl_favorite_buttons(self) -> None:
         if not hasattr(self, "pl_fav_add_btn"):
             return
-        sel = len(self.pl_track_panel.get_selected_tracks())
-        vis = self.pl_track_panel.visible_count
-        enabled = vis > 0 and not self._fav_op_busy
-        self.pl_fav_add_btn.setEnabled(enabled)
-        self.pl_fav_del_btn.setEnabled(enabled)
-        if sel > 0:
-            scope = f"已勾选的 {sel} 首歌曲"
-        elif self.pl_track_panel.is_filtered:
-            scope = f"当前筛选出的 {vis} 首歌曲"
-        else:
-            scope = f"当前歌单的 {vis} 首歌曲"
-        self.pl_fav_add_btn.setToolTip(f"批量添加到「我喜欢」（目标：{scope}）")
-        self.pl_fav_del_btn.setToolTip(f"批量从「我喜欢」移除（目标：{scope}）")
+        self._update_single_panel_fav_buttons(
+            self.pl_track_panel, self.pl_fav_add_btn, self.pl_fav_del_btn, "歌单"
+        )
+        if hasattr(self, "pl_upgrade_btn"):
+            sel = len(self.pl_track_panel.get_selected_tracks())
+            vis = self.pl_track_panel.visible_count
+            self.pl_upgrade_btn.setEnabled(vis > 0 and not self._fav_op_busy)
+            if sel > 0:
+                scope = f"已勾选的 {sel} 首歌曲"
+            elif self.pl_track_panel.is_filtered:
+                scope = f"当前筛选出的 {vis} 首歌曲"
+            else:
+                scope = f"当前歌单的 {vis} 首歌曲"
+            self.pl_upgrade_btn.setToolTip(
+                f"搜索同名更高音质版本并替换（取消旧版喜欢、添加新版喜欢；目标：{scope}）"
+            )
+        if hasattr(self, "song_track_panel"):
+            self._update_single_panel_fav_buttons(
+                self.song_track_panel,
+                getattr(self, "song_fav_add_btn", None),
+                getattr(self, "song_fav_del_btn", None),
+                "搜索结果",
+            )
+        if hasattr(self, "album_track_panel"):
+            self._update_single_panel_fav_buttons(
+                self.album_track_panel,
+                getattr(self, "album_fav_add_btn", None),
+                getattr(self, "album_fav_del_btn", None),
+                "专辑曲目",
+            )
 
-    def _on_playlist_favorite_clicked(self, add: bool) -> None:
+    def _on_single_favorite_toggle(self, track_obj: object, add: bool) -> None:
+        track: Track = track_obj  # type: ignore[assignment]
+        if not self.store.config.is_logged_in:
+            self._open_qr_login()
+            return
+        fav_pl = self._get_favorite_playlist()
+        if fav_pl is None or not fav_pl.listid:
+            QMessageBox.warning(self, "未找到「我喜欢」歌单", "未能找到账号的「我喜欢」歌单，请先点击「刷新歌单」。")
+            return
+        h = (track.hash or "").strip().lower()
+        if not h or h in self._pending_heart_ops:
+            return
+        op_key = song_identity_key(track)
+
+        # Optimistic UI feedback so single heart clicks feel instantaneous
+        self._pending_heart_ops[h] = (add, op_key)
+        if add:
+            self._fav_hashes.add(h)
+            if op_key[0]:
+                self._fav_keys.add(op_key)
+        else:
+            self._fav_hashes.discard(h)
+            if op_key[0]:
+                self._fav_keys.discard(op_key)
+        self._sync_favorite_hearts()
+
+        fav_cache_key = fav_pl.global_collection_id or fav_pl.listid
+        cached_fav = self._playlist_cache.get(fav_cache_key)
+        action_name = "喜欢" if add else "取消喜欢"
+
+        def _work() -> Dict[str, object]:
+            fav_tracks = list(cached_fav) if cached_fav is not None else self.api.get_playlist_tracks(fav_pl)
+            if add:
+                to_add, skipped = plan_favorite_add([track], fav_tracks)
+                if not to_add:
+                    return {"ok": True, "mode": "already", "removed_fids": set(), "fav_tracks": fav_tracks}
+                ok_cnt, errs = self.api.add_tracks_to_playlist(fav_pl.listid, to_add)
+                if errs or ok_cnt == 0:
+                    raise RuntimeError(errs[0] if errs else "添加失败")
+                # Refresh to capture the newly assigned fileid so a later unlike works immediately.
+                refreshed = self.api.get_playlist_tracks(fav_pl, no_cache=True)
+                return {"ok": True, "mode": "added", "removed_fids": set(), "fav_tracks": refreshed}
+            else:
+                fileids, not_in_fav, missing_fid = plan_favorite_remove([track], fav_tracks)
+                if not fileids and missing_fid > 0:
+                    fav_tracks = self.api.get_playlist_tracks(fav_pl, no_cache=True)
+                    fileids, not_in_fav, missing_fid = plan_favorite_remove([track], fav_tracks)
+                if not fileids:
+                    if missing_fid > 0:
+                        raise RuntimeError("歌曲缺少 fileid，请刷新歌单后重试")
+                    return {"ok": True, "mode": "not_in_fav", "removed_fids": set(), "fav_tracks": fav_tracks}
+                ok_cnt, errs = self.api.remove_tracks_from_playlist(fav_pl.listid, fileids)
+                if errs or ok_cnt == 0:
+                    raise RuntimeError(errs[0] if errs else "移除失败")
+                return {"ok": True, "mode": "removed", "removed_fids": set(fileids), "fav_tracks": fav_tracks}
+
+        def _on_done(res: object) -> None:
+            data = res  # type: ignore[assignment]
+            mode = str(data["mode"])
+            self._pending_heart_ops.pop(h, None)
+            if mode == "removed":
+                removed_fids: set[int] = set(data["removed_fids"])
+                base_list = self._playlist_cache.get(fav_cache_key)
+                if base_list is None:
+                    base_list = list(data["fav_tracks"])
+                updated = [t for t in base_list if t.fileid not in removed_fids and (t.hash or "").strip().lower() != h]
+                self._playlist_cache[fav_cache_key] = updated
+                self._update_playlist_item_count(fav_pl, len(updated))
+                self._sync_favorite_hearts_from_tracks(updated)
+                if self._is_same_playlist(self._current_playlist, fav_pl):
+                    self._refresh_fav_playlist_view(fav_pl, updated)
+                self._append_log(f"已取消喜欢：{track.title} - {track.artist}")
+            elif mode == "added":
+                updated = list(data["fav_tracks"])
+                self._playlist_cache[fav_cache_key] = updated
+                self._update_playlist_item_count(fav_pl, len(updated))
+                self._sync_favorite_hearts_from_tracks(updated)
+                if self._is_same_playlist(self._current_playlist, fav_pl):
+                    self._refresh_fav_playlist_view(fav_pl, updated)
+                self._append_log(f"已喜欢：{track.title} - {track.artist}")
+            else:
+                updated = list(data["fav_tracks"])
+                self._playlist_cache[fav_cache_key] = updated
+                self._sync_favorite_hearts_from_tracks(updated)
+
+        def _on_err(err: str) -> None:
+            self._pending_heart_ops.pop(h, None)
+            # Revert optimistic heart toggle based on actual playlist cache
+            base_list = self._playlist_cache.get(fav_cache_key)
+            if base_list is not None:
+                self._sync_favorite_hearts_from_tracks(base_list)
+            else:
+                if add:
+                    self._fav_hashes.discard(h)
+                    if op_key[0]:
+                        self._fav_keys.discard(op_key)
+                else:
+                    self._fav_hashes.add(h)
+                    if op_key[0]:
+                        self._fav_keys.add(op_key)
+                self._sync_favorite_hearts()
+            self._append_log(f"单首{action_name}失败 [{track.title}]: {err}")
+            QMessageBox.warning(self, f"{action_name}失败", f"{track.title} - {track.artist}\n{err}")
+
+        self._run_bg(_work, on_result=_on_done, on_error=_on_err)
+
+    def _on_playlist_upgrade_clicked(self) -> None:
         if not self.store.config.is_logged_in:
             self._open_qr_login()
             return
@@ -1592,12 +1928,57 @@ class MainWindow(QMainWindow):
         if not targets:
             return
 
+        fav_cache_key = fav_pl.global_collection_id or fav_pl.listid
+        cached_fav = self._playlist_cache.get(fav_cache_key)
+        current_pl = self._current_playlist
+
+        dlg = QualityReplaceDialog(
+            api=self.api,
+            fav_pl=fav_pl,
+            target_tracks=targets,
+            cached_fav_tracks=cached_fav,
+            log_callback=self._append_log,
+            parent=self,
+        )
+
+        def _on_replaced(new_fav_tracks_obj: object) -> None:
+            new_fav_tracks: List[Track] = list(new_fav_tracks_obj)  # type: ignore[arg-type]
+            self._playlist_cache[fav_cache_key] = new_fav_tracks
+            self._update_playlist_item_count(fav_pl, len(new_fav_tracks))
+            self._sync_favorite_hearts_from_tracks(new_fav_tracks)
+
+            if current_pl is not None and self._current_playlist is current_pl and self._is_same_playlist(current_pl, fav_pl):
+                self._refresh_fav_playlist_view(fav_pl, new_fav_tracks)
+            self.pl_hint_lbl.setText(f"已更新「{fav_pl.name}」（共 {len(new_fav_tracks)} 首）")
+
+        dlg.replacement_completed.connect(_on_replaced)
+        dlg.exec()
+
+    def _on_playlist_favorite_clicked(self, add: bool) -> None:
+        self._on_panel_favorite_clicked(self.pl_track_panel, add=add, source_label="歌单")
+
+    def _on_panel_favorite_clicked(self, panel: TrackTablePanel, add: bool, source_label: str) -> None:
+        if not self.store.config.is_logged_in:
+            self._open_qr_login()
+            return
+        if self._fav_op_busy:
+            return
+        fav_pl = self._get_favorite_playlist()
+        if fav_pl is None or not fav_pl.listid:
+            QMessageBox.warning(self, "未找到「我喜欢」歌单", "未能找到账号的「我喜欢」歌单，请先点击「刷新歌单」。")
+            return
+
+        selected = panel.get_selected_tracks()
+        targets = selected if selected else panel.get_visible_tracks()
+        if not targets:
+            return
+
         if selected:
             scope_desc = f"已勾选的 {len(targets)} 首歌曲"
-        elif self.pl_track_panel.is_filtered:
+        elif panel.is_filtered:
             scope_desc = f"当前筛选结果中的 {len(targets)} 首歌曲"
         else:
-            scope_desc = f"当前歌单中的全部 {len(targets)} 首歌曲"
+            scope_desc = f"当前{source_label}中的全部 {len(targets)} 首歌曲"
 
         action_name = "喜欢" if add else "取消喜欢"
         detail = (
@@ -1637,7 +2018,7 @@ class MainWindow(QMainWindow):
                         "refreshed": False,
                     }
                 ok_cnt, errs = self.api.add_tracks_to_playlist(fav_pl.listid, to_add)
-                refreshed_tracks = self.api.get_playlist_tracks(fav_pl) if ok_cnt > 0 else fav_tracks
+                refreshed_tracks = self.api.get_playlist_tracks(fav_pl, no_cache=True) if ok_cnt > 0 else fav_tracks
                 return {
                     "add": True,
                     "succeeded": ok_cnt,
@@ -1660,7 +2041,14 @@ class MainWindow(QMainWindow):
                         "refreshed": False,
                     }
                 ok_cnt, errs = self.api.remove_tracks_from_playlist(fav_pl.listid, fileids)
-                refreshed_tracks = self.api.get_playlist_tracks(fav_pl) if ok_cnt > 0 else fav_tracks
+                if ok_cnt > 0 and not errs:
+                    # Fast path: remove deleted fileids locally without re-fetching the entire playlist.
+                    removed_fids = set(fileids)
+                    refreshed_tracks = [t for t in fav_tracks if t.fileid not in removed_fids]
+                elif ok_cnt > 0:
+                    refreshed_tracks = self.api.get_playlist_tracks(fav_pl, no_cache=True)
+                else:
+                    refreshed_tracks = fav_tracks
                 return {
                     "add": False,
                     "succeeded": ok_cnt,
@@ -1683,20 +2071,15 @@ class MainWindow(QMainWindow):
             self._playlist_cache[fav_cache_key] = new_fav_tracks
             if refreshed:
                 self._update_playlist_item_count(fav_pl, len(new_fav_tracks))
+            self._sync_favorite_hearts_from_tracks(new_fav_tracks)
 
             is_viewing_fav = (
                 current_pl is not None
                 and self._current_playlist is current_pl
-                and (
-                    (fav_pl.listid and current_pl.listid == fav_pl.listid)
-                    or (fav_pl.global_collection_id and current_pl.global_collection_id == fav_pl.global_collection_id)
-                )
+                and self._is_same_playlist(current_pl, fav_pl)
             )
             if refreshed and is_viewing_fav:
-                self.pl_name_lbl.setText(f"{fav_pl.name}（共 {len(new_fav_tracks)} 首）")
-                self._refresh_playlist_filter_options(new_fav_tracks, reset_selection=False)
-                self.pl_track_panel.set_tracks(new_fav_tracks, default_checked=False)
-                self._apply_playlist_filters()
+                self._refresh_fav_playlist_view(fav_pl, new_fav_tracks)
 
             parts: List[str] = []
             if add:

@@ -147,6 +147,15 @@ class AuthExpiredError(ApiError):
     """Raised when user login session/token has expired or become invalid."""
 
 
+class VerificationRequiredError(ApiError):
+    """Raised when the upstream API demands anti-bot / device verification."""
+
+
+def _is_verify_required_message(message: str) -> bool:
+    s = str(message or "")
+    return "需要验证" in s or "verify" in s.lower()
+
+
 _AUTH_EXPIRED_CODES = {20017, 20018, 20019, 30001, 30016, 401}
 _AUTH_EXPIRED_KEYWORDS = (
     "请先登录",
@@ -320,6 +329,11 @@ class KuGouApiClient:
                 bits.append(f"items={len(d['song_data']['song_list'])}")
             if norm_path == "login/qr/check" and "status" in d:
                 bits.append(f"qr_status={d.get('status')}")
+        if norm_path in ("playlist/tracks/del", "playlist/tracks/add") and isinstance(d, dict):
+            compact = {k: v for k, v in d.items() if k != "token"}
+            if compact:
+                text = str(compact)
+                bits.append(f"data={text[:120]}")
         if norm_path == "song/url":
             ext = data.get("extName") or data.get("ext")
             br = _to_int(data.get("bitRate") or data.get("bitrate"), 0)
@@ -418,6 +432,12 @@ class KuGouApiClient:
             if resp.status_code >= 400:
                 err_msg = data.get("error_msg") or data.get("errmsg") or data.get("error") or f"HTTP {resp.status_code}"
                 self._log(f"API ✗ {log_target} | HTTP {resp.status_code} | {ms} ms" + (f" | {summary}" if summary else ""))
+                if _is_verify_required_message(err_msg):
+                    raise VerificationRequiredError(
+                        f"接口错误 ({path}): {err_msg}",
+                        status_code=resp.status_code,
+                        payload=data,
+                    )
                 if attempt < retries and (resp.status_code >= 500 or resp.status_code == 429):
                     self._log(f"API ↻ 第 {attempt + 1}/{retries} 次重试（等待 {retry_wait_ms} ms）: {clean_path}")
                     if retry_wait_sec > 0:
@@ -663,7 +683,7 @@ class KuGouApiClient:
 
             creator_id = str(item.get("list_create_userid") or item.get("userid") or "")
             is_created = (creator_id == userid) if creator_id and userid else True
-            is_default = _to_int(item.get("is_def"), 0) == 1 or name == "我喜欢"
+            is_default = _to_int(item.get("is_def"), 0) == 1 or (is_created and name == "我喜欢")
             pic = format_cover_url(item.get("pic") or item.get("picurl") or item.get("img"), 300)
             playlists.append(
                 Playlist(
@@ -679,8 +699,12 @@ class KuGouApiClient:
                 )
             )
 
-        # Put "我喜欢" first, then created playlists, then collected playlists
-        playlists.sort(key=lambda p: (0 if p.is_default else (1 if p.is_created else 2)))
+        # Put created "我喜欢" first, then other default playlists (e.g. "默认收藏"), then created, then collected
+        playlists.sort(
+            key=lambda p: (
+                0 if (p.is_created and p.name == "我喜欢") else (1 if p.is_default else (2 if p.is_created else 3))
+            )
+        )
         return playlists
 
     def _parse_playlist_track(self, item: Dict[str, Any], source_tag: str = "") -> Optional[Track]:
@@ -901,8 +925,12 @@ class KuGouApiClient:
             raise ApiError("获取歌单歌曲失败: " + " | ".join(errors))
         return [], playlist.count, False, endpoint or "all"
 
-    def get_playlist_tracks(self, playlist: Playlist, max_pages: int = 20) -> List[Track]:
-        """Fetch all tracks in a playlist once, using parallel 300-track pages."""
+    def get_playlist_tracks(self, playlist: Playlist, max_pages: int = 20, no_cache: bool = True) -> List[Track]:
+        """Fetch all tracks in a playlist once, using parallel 300-track pages.
+
+        Defaults to no_cache=True so refreshes bypass KuGouMusicApi's 2-minute apicache
+        after add/delete/upgrade operations (MainWindow maintains its own in-memory cache).
+        """
         import math
         from concurrent.futures import ThreadPoolExecutor
 
@@ -914,7 +942,7 @@ class KuGouApiClient:
 
             def _fetch_ep(pg: int, ep_name: str) -> Tuple[int, List[Track]]:
                 batch, _t, _hm, _used = self.get_playlist_tracks_page(
-                    playlist, page=pg, pagesize=pagesize, endpoint=ep_name, no_cache=False
+                    playlist, page=pg, pagesize=pagesize, endpoint=ep_name, no_cache=no_cache
                 )
                 return pg, batch
 
@@ -935,7 +963,7 @@ class KuGouApiClient:
                 pass
 
         first_tracks, total, has_more, ep = self.get_playlist_tracks_page(
-            playlist, page=1, pagesize=pagesize, endpoint="", no_cache=False
+            playlist, page=1, pagesize=pagesize, endpoint="", no_cache=no_cache
         )
         if not first_tracks or not has_more:
             if any(t.collect_time > 0 for t in first_tracks):
@@ -954,7 +982,7 @@ class KuGouApiClient:
 
         def _fetch(pg: int) -> Tuple[int, List[Track]]:
             batch, _t, _hm, _ep = self.get_playlist_tracks_page(
-                playlist, page=pg, pagesize=pagesize, endpoint=ep, no_cache=False
+                playlist, page=pg, pagesize=pagesize, endpoint=ep, no_cache=no_cache
             )
             return pg, batch
 
@@ -974,6 +1002,26 @@ class KuGouApiClient:
         # /playlist/tracks/add splits entries on "," and fields on "|" without escaping.
         return clean_text(text).replace(",", "，").replace("|", "｜")
 
+    @staticmethod
+    def _extract_playlist_mutation_error(resp: Dict[str, Any]) -> Optional[str]:
+        """Return error message if a playlist add/del response indicates failure at top-level or nested data."""
+        for obj in (resp, resp.get("data") if isinstance(resp.get("data"), dict) else None):
+            if not isinstance(obj, dict):
+                continue
+            err_code_raw = obj.get("error_code")
+            if err_code_raw is None:
+                err_code_raw = obj.get("errcode")
+            err_code = _to_int(err_code_raw, 0)
+            status = obj.get("status")
+            if status == 0 or err_code != 0:
+                return str(
+                    obj.get("error_msg")
+                    or obj.get("errmsg")
+                    or obj.get("error")
+                    or f"status={status}, err={err_code}"
+                )
+        return None
+
     def add_tracks_to_playlist(
         self,
         listid: str,
@@ -992,6 +1040,7 @@ class KuGouApiClient:
         if not tracks:
             return 0, []
 
+        listid_payload: Any = int(target_listid) if target_listid.isdigit() else target_listid
         succeeded = 0
         errors: List[str] = []
         step = max(1, int(chunk_size))
@@ -1010,23 +1059,13 @@ class KuGouApiClient:
                 resp = self.request(
                     "/playlist/tracks/add",
                     method="POST",
-                    json_body={"listid": target_listid, "data": ",".join(entries)},
+                    json_body={"listid": listid_payload, "data": ",".join(entries)},
                     no_cache=True,
                     timeout=25,
                 )
-                err_code_raw = resp.get("error_code")
-                if err_code_raw is None:
-                    err_code_raw = resp.get("errcode")
-                err_code = _to_int(err_code_raw, 0)
-                status = resp.get("status")
-                if status == 0 or err_code != 0:
-                    msg = str(
-                        resp.get("error_msg")
-                        or resp.get("errmsg")
-                        or resp.get("error")
-                        or f"status={status}, err={err_code}"
-                    )
-                    errors.append(f"第 {i // step + 1} 批添加失败: {msg}")
+                err_msg = self._extract_playlist_mutation_error(resp)
+                if err_msg:
+                    errors.append(f"第 {i // step + 1} 批添加失败: {err_msg}")
                 else:
                     succeeded += len(entries)
             except AuthExpiredError:
@@ -1054,6 +1093,7 @@ class KuGouApiClient:
         if not valid_ids:
             return 0, []
 
+        listid_payload: Any = int(target_listid) if target_listid.isdigit() else target_listid
         succeeded = 0
         errors: List[str] = []
         step = max(1, int(chunk_size))
@@ -1063,23 +1103,13 @@ class KuGouApiClient:
                 resp = self.request(
                     "/playlist/tracks/del",
                     method="POST",
-                    json_body={"listid": target_listid, "fileids": ",".join(str(x) for x in batch)},
+                    json_body={"listid": listid_payload, "fileids": ",".join(str(x) for x in batch)},
                     no_cache=True,
                     timeout=25,
                 )
-                err_code_raw = resp.get("error_code")
-                if err_code_raw is None:
-                    err_code_raw = resp.get("errcode")
-                err_code = _to_int(err_code_raw, 0)
-                status = resp.get("status")
-                if status == 0 or err_code != 0:
-                    msg = str(
-                        resp.get("error_msg")
-                        or resp.get("errmsg")
-                        or resp.get("error")
-                        or f"status={status}, err={err_code}"
-                    )
-                    errors.append(f"第 {i // step + 1} 批移除失败: {msg}")
+                err_msg = self._extract_playlist_mutation_error(resp)
+                if err_msg:
+                    errors.append(f"第 {i // step + 1} 批移除失败: {err_msg}")
                 else:
                     succeeded += len(batch)
             except AuthExpiredError:
@@ -1330,6 +1360,7 @@ class KuGouApiClient:
             candidate_hashes.append(q_specific)
 
         last_data: Dict[str, Any] = {}
+        dfid_refreshed = False
         for h in candidate_hashes:
             params: Dict[str, Any] = {
                 "hash": h,
@@ -1340,12 +1371,22 @@ class KuGouApiClient:
             if free_part:
                 params["free_part"] = 1
 
-            data = self.request("/song/url", params=params, no_cache=True, timeout=25)
+            try:
+                data = self.request("/song/url", params=params, no_cache=True, timeout=25)
+            except VerificationRequiredError:
+                if dfid_refreshed:
+                    raise
+                dfid_refreshed = True
+                self._log("检测到接口要求验证，正在重新注册设备指纹 (dfid) 并重试一次...")
+                self.ensure_device_registered(force=True)
+                data = self.request("/song/url", params=params, no_cache=True, timeout=25)
             last_data = data
 
-            # Check if response demands verification / missing dfid
+            # Fallback for proxies returning HTTP 200 with a verification message in body
             err_msg = str(data.get("error_msg") or data.get("errmsg") or data.get("error") or "")
-            if "需要验证" in err_msg or "verify" in err_msg.lower():
+            if _is_verify_required_message(err_msg) and not dfid_refreshed:
+                dfid_refreshed = True
+                self._log("检测到接口要求验证，正在重新注册设备指纹 (dfid) 并重试一次...")
                 self.ensure_device_registered(force=True)
                 data = self.request("/song/url", params=params, no_cache=True, timeout=25)
                 last_data = data

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -35,6 +36,14 @@ VIPER_QUALITIES: tuple[str, ...] = (
 
 QUALITY_LABELS: Dict[str, str] = {k: v for k, v in QUALITY_OPTIONS}
 QUALITY_LABELS["super"] = "DSD 超高无损"
+
+
+def quality_rank(quality: str) -> int:
+    """Return ordinal rank for a quality key (smaller number = higher quality)."""
+    try:
+        return QUALITY_FALLBACK_ORDER.index(quality)
+    except ValueError:
+        return len(QUALITY_FALLBACK_ORDER)
 
 
 def default_download_dir() -> str:
@@ -160,6 +169,16 @@ class Track:
         if mq == "320":
             return "HQ"
         return "标准"
+
+
+def song_identity_key(track: Track) -> tuple[str, str]:
+    """Return normalized (title, artists) key treating same title+artist as the same song across albums."""
+    title = re.sub(r"\s+", " ", (track.title or "").replace("\u3000", " ")).strip().lower()
+    raw_artist = re.sub(r"\s+", " ", (track.artist or "").replace("\u3000", " ")).strip().lower()
+    if not title or not raw_artist:
+        return ("", "")
+    artists = sorted({p.strip() for p in raw_artist.split("、") if p.strip()})
+    return (title, "、".join(artists) if artists else raw_artist)
 
 
 def resolve_target_quality(track: Track, requested_quality: str) -> str:

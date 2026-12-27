@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Tuple
 import requests
 from PySide6.QtCore import QObject, Signal
 
-from app.api_client import ApiError, AuthExpiredError, KuGouApiClient, sanitize_filename
+from app.api_client import ApiError, AuthExpiredError, KuGouApiClient, VerificationRequiredError, sanitize_filename
 from app.config_store import ConfigStore
 from app.metadata import detect_audio_extension, write_audio_metadata
 from app.models import (
@@ -558,7 +558,7 @@ class DownloadManager(QObject):
                     self._emit_log(f"跳过回退音质: {task.track.title}-{task.track.artist} [请求 {req_label}，返回 {act_label}]")
                     continue
                 return info, ""
-            except AuthExpiredError as exc:
+            except (AuthExpiredError, VerificationRequiredError) as exc:
                 return None, str(exc)
             except ApiError as exc:
                 last_err = str(exc)
