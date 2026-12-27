@@ -1584,14 +1584,29 @@ class MainWindow(QMainWindow):
                 break
 
     def _on_playlists_loaded(self, playlists: object) -> None:
+        prev_pl = self._current_playlist
         self._playlists = list(playlists)  # type: ignore[arg-type]
+
+        target_row = 0
+        if prev_pl is not None:
+            for idx, pl in enumerate(self._playlists):
+                if self._is_same_playlist(pl, prev_pl):
+                    target_row = idx
+                    break
+
+        self.playlist_list.blockSignals(True)
         self.playlist_list.clear()
         for pl in self._playlists:
             item = QListWidgetItem(self._format_playlist_item_text(pl))
             self.playlist_list.addItem(item)
+        self.playlist_list.blockSignals(False)
+
         self.pl_hint_lbl.setText(f"共获取到 {len(self._playlists)} 个歌单")
         if self._playlists:
-            self.playlist_list.setCurrentRow(0)
+            self.playlist_list.setCurrentRow(target_row)
+            cur_item = self.playlist_list.item(target_row)
+            if cur_item is not None:
+                self.playlist_list.scrollToItem(cur_item)
 
     def _on_playlist_selected(self, row: int) -> None:
         if row < 0 or row >= len(self._playlists):

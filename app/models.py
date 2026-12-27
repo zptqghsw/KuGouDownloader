@@ -220,6 +220,7 @@ class Playlist:
     creator_id: str = ""
     is_created: bool = True
     is_default: bool = False
+    collect_time: int = 0
 
 
 @dataclass

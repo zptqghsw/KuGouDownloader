@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime
 import html
 import re
 import threading
@@ -75,6 +76,27 @@ def _to_int(value: Any, default: int = 0) -> int:
         return int(float(value))
     except (ValueError, TypeError):
         return default
+
+
+def _parse_timestamp_sec(value: Any) -> int:
+    """Parse Unix seconds/ms or datetime string into Unix seconds (0 if unavailable)."""
+    if value is None or value == "":
+        return 0
+    if isinstance(value, (int, float)):
+        ts = int(value)
+        return ts // 1000 if ts > 10_000_000_000 else max(0, ts)
+    s = str(value).strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        ts = int(s)
+        return ts // 1000 if ts > 10_000_000_000 else ts
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return int(datetime.strptime(s[:19], fmt).timestamp())
+        except ValueError:
+            continue
+    return 0
 
 
 def _strip_audio_ext(name: str) -> str:
@@ -699,7 +721,15 @@ class KuGouApiClient:
 
             creator_id = str(item.get("list_create_userid") or item.get("userid") or "")
             is_created = (creator_id == userid) if creator_id and userid else True
-            is_default = _to_int(item.get("is_def"), 0) == 1 or (is_created and name == "我喜欢")
+            is_default = _to_int(item.get("is_def"), 0) in (1, 2) or (is_created and name == "我喜欢")
+            collect_time = next(
+                (
+                    ts
+                    for key in ("collect_time", "collecttime", "add_time", "addtime", "create_time", "list_create_time", "update_time")
+                    if (ts := _parse_timestamp_sec(item.get(key))) > 0
+                ),
+                0,
+            )
             pic = format_cover_url(item.get("pic") or item.get("picurl") or item.get("img"), 300)
             playlists.append(
                 Playlist(
@@ -712,15 +742,22 @@ class KuGouApiClient:
                     creator_id=creator_id,
                     is_created=is_created,
                     is_default=is_default,
+                    collect_time=collect_time,
                 )
             )
 
-        # Put created "我喜欢" first, then other default playlists (e.g. "默认收藏"), then created, then collected
-        playlists.sort(
-            key=lambda p: (
-                0 if (p.is_created and p.name == "我喜欢") else (1 if p.is_default else (2 if p.is_created else 3))
-            )
-        )
+        # Order: created "我喜欢" -> created playlists -> collected playlists;
+        # within each group sort by collect/create time descending.
+        def _playlist_sort_key(p: Playlist) -> Tuple[int, int]:
+            if p.is_created and p.name == "我喜欢":
+                group = 0
+            elif p.is_created:
+                group = 1
+            else:
+                group = 2
+            return (group, -int(p.collect_time or 0))
+
+        playlists.sort(key=_playlist_sort_key)
         return playlists
 
     def _parse_playlist_track(self, item: Dict[str, Any], source_tag: str = "") -> Optional[Track]:
