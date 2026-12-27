@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.api_client import AuthExpiredError, KuGouApiClient
-from app.models import Playlist, Track, quality_rank
+from app.models import Playlist, QUALITY_FALLBACK_ORDER, Track, quality_rank
 
 
 _SEARCH_MAX_QUALITY_RANK = quality_rank("high")
@@ -51,11 +51,17 @@ def normalize_song_title(title: str) -> str:
     return re.sub(r"\s+", " ", (title or "").replace("\u3000", " ")).strip().lower()
 
 
-def find_higher_quality_replacement(track: Track, candidates: List[Track]) -> Optional[Track]:
+def find_higher_quality_replacement(
+    track: Track,
+    candidates: List[Track],
+    require_higher: bool = True,
+) -> Optional[Track]:
     """Return the first highest-quality same-name alternative track from search results.
 
     Ignores parenthetical remarks in `track.title` when matching candidate titles.
-    Returns None when no alternative has a strictly higher quality than `track`.
+    When `require_higher` is True, returns None unless a candidate has strictly higher
+    quality than `track`. When False (used for replacing failed downloads), returns the
+    first highest-quality other version regardless of the failed track's metadata quality.
     """
     target_title = normalize_song_title(strip_title_parentheses(track.title))
     if not target_title:
@@ -64,7 +70,7 @@ def find_higher_quality_replacement(track: Track, candidates: List[Track]) -> Op
     old_rank = quality_rank(track.max_quality)
 
     best: Optional[Track] = None
-    best_rank = old_rank
+    best_rank = old_rank if require_higher else (len(QUALITY_FALLBACK_ORDER) + 1)
     for cand in candidates:
         cand_hash = (cand.hash or "").strip().lower()
         if not cand_hash or cand_hash == old_hash:
@@ -101,6 +107,7 @@ def classify_replacement(
     already_best: bool = False,
     error_msg: str = "",
     fav_name: str = "我喜欢",
+    allow_missing_old: bool = False,
 ) -> QualityReplaceItem:
     """Build a QualityReplaceItem describing whether/how `old_track` can be replaced."""
     old_hash = (old_track.hash or "").strip().lower()
@@ -125,13 +132,13 @@ def classify_replacement(
         return QualityReplaceItem(
             old_track=old_track,
             status="no_upgrade",
-            message="未找到同名更高音质版本",
+            message="未找到同名其他版本" if allow_missing_old else "未找到同名更高音质版本",
             old_in_fav=old_in_fav,
         )
 
     new_hash = (new_track.hash or "").strip().lower()
     new_in_fav = new_hash in fav_by_hash
-    if not old_in_fav:
+    if not old_in_fav and not allow_missing_old:
         msg = (
             f"原曲缺少 fileid（请刷新歌单重试）"
             if old_matches
@@ -145,6 +152,36 @@ def classify_replacement(
             old_in_fav=False,
             new_in_fav=new_in_fav,
             checked=False,
+        )
+    if allow_missing_old:
+        if new_in_fav:
+            msg = (
+                "新版已在喜欢（将下载新版，旧版取消喜欢并移出队列）"
+                if old_in_fav
+                else "新版已在喜欢（将下载新版，移出旧任务）"
+            )
+            return QualityReplaceItem(
+                old_track=old_track,
+                new_track=new_track,
+                status="new_already_liked",
+                message=msg,
+                old_in_fav=old_in_fav,
+                new_in_fav=True,
+                checked=True,
+            )
+        msg = (
+            "可替换（新版加入喜欢并下载，旧版取消喜欢并移出队列）"
+            if old_in_fav
+            else "旧版不在喜欢（将添加新版到喜欢并下载，移出旧任务）"
+        )
+        return QualityReplaceItem(
+            old_track=old_track,
+            new_track=new_track,
+            status="matched",
+            message=msg,
+            old_in_fav=old_in_fav,
+            new_in_fav=False,
+            checked=True,
         )
     if new_in_fav:
         return QualityReplaceItem(
@@ -174,6 +211,7 @@ def execute_quality_replacements(
     items: List[QualityReplaceItem],
     chunk_size: int = 50,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    allow_missing_old: bool = False,
 ) -> Dict[str, Any]:
     """Execute confirmed quality replacements safely against `fav_pl`.
 
@@ -199,7 +237,7 @@ def execute_quality_replacements(
             continue
         seen_old.add(oh)
         matches = fav_by_hash.get(oh, [])
-        if not any(m.fileid > 0 for m in matches):
+        if not any(m.fileid > 0 for m in matches) and not allow_missing_old:
             skipped_missing_old += 1
             continue
         valid_items.append(it)
@@ -213,6 +251,7 @@ def execute_quality_replacements(
             "errors": [],
             "fav_tracks": list(fav_tracks),
             "refreshed": False,
+            "replaced_pairs": [],
         }
 
     step = max(1, int(chunk_size))
@@ -221,6 +260,7 @@ def execute_quality_replacements(
     added_total = 0
     removed_total = 0
     errors: List[str] = []
+    replaced_pairs: List[Tuple[Track, Track]] = []
 
     for start in range(0, total, step):
         chunk = valid_items[start : start + step]
@@ -249,6 +289,11 @@ def execute_quality_replacements(
             added_total += ok_add
             existing_hashes.update(chunk_new_hashes)
 
+        # Record pairs whose new version is now confirmed in favorites.
+        for it in chunk:
+            if it.new_track is not None:
+                replaced_pairs.append((it.old_track, it.new_track))
+
         # Collect old fileids for this chunk whose replacement is now confirmed in favorites
         old_fileids: List[int] = []
         seen_fids: set[int] = set()
@@ -266,6 +311,8 @@ def execute_quality_replacements(
                 errors.extend(rm_errs)
             else:
                 replaced += len(chunk)
+        elif allow_missing_old:
+            replaced += len(chunk)
         else:
             skipped_missing_old += len(chunk)
 
@@ -281,6 +328,7 @@ def execute_quality_replacements(
         "errors": errors,
         "fav_tracks": new_fav_tracks,
         "refreshed": refreshed,
+        "replaced_pairs": replaced_pairs,
     }
 
 
@@ -312,6 +360,7 @@ class QualityReplaceDialog(QDialog):
     """Scan selected/visible playlist tracks for higher-quality same-name versions and replace them."""
 
     replacement_completed = Signal(object)  # List[Track] refreshed fav_tracks
+    replaced_pairs_ready = Signal(object)  # List[Tuple[Track, Track]] succeeded (old, new) pairs
 
     def __init__(
         self,
@@ -321,10 +370,12 @@ class QualityReplaceDialog(QDialog):
         cached_fav_tracks: Optional[List[Track]] = None,
         log_callback: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
+        replace_failed_mode: bool = False,
     ) -> None:
         super().__init__(parent)
         self.api = api
         self.fav_pl = fav_pl
+        self._replace_failed_mode = replace_failed_mode
         # Deduplicate target tracks by lowercase hash preserving order
         seen: set[str] = set()
         deduped: List[Track] = []
@@ -351,7 +402,7 @@ class QualityReplaceDialog(QDialog):
         self._bridge.exec_done.connect(self._on_exec_done)
         self._bridge.failed.connect(self._on_worker_failed)
 
-        self.setWindowTitle("批量替换为高音质版本")
+        self.setWindowTitle("批量替换下载失败歌曲" if self._replace_failed_mode else "批量替换为高音质版本")
         self.resize(920, 580)
         self.setMinimumSize(760, 460)
 
@@ -367,10 +418,18 @@ class QualityReplaceDialog(QDialog):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        desc = QLabel(
-            f"将对 {len(self._targets)} 首歌曲按歌名搜索同名版本，取列表中第一个音质最高的版本；"
-            f"确认后将新版本添加到「{self.fav_pl.name}」（listid: {self.fav_pl.listid}）并移除原低音质版本。"
-        )
+        if self._replace_failed_mode:
+            desc_text = (
+                f"将对 {len(self._targets)} 首下载失败的歌曲按歌名（忽略括号内容）搜索其他版本，"
+                f"取列表中第一个音质最高的其他版本；确认后将新版本加入「{self.fav_pl.name}」（listid: {self.fav_pl.listid}）"
+                f"并加入下载队列，同时将失败旧版本取消喜欢并从下载队列移除。"
+            )
+        else:
+            desc_text = (
+                f"将对 {len(self._targets)} 首歌曲按歌名搜索同名版本，取列表中第一个音质最高的版本；"
+                f"确认后将新版本添加到「{self.fav_pl.name}」（listid: {self.fav_pl.listid}）并移除原低音质版本。"
+            )
+        desc = QLabel(desc_text)
         desc.setWordWrap(True)
         desc.setObjectName("mutedLabel")
         layout.addWidget(desc)
@@ -505,19 +564,37 @@ class QualityReplaceDialog(QDialog):
                     _safe_emit(self._bridge.progress, idx - 1, total, f"正在搜索 {idx}/{total}：{prog_name}")
 
                     # /search only returns quality hashes up to Hi-Res ("high").
-                    if quality_rank(tr.max_quality) <= _SEARCH_MAX_QUALITY_RANK:
-                        item = classify_replacement(tr, None, fav_by_hash, already_best=True, fav_name=self.fav_pl.name)
+                    # In failed-replacement mode, never skip high-quality failed tracks because we want another hash/version.
+                    if not self._replace_failed_mode and quality_rank(tr.max_quality) <= _SEARCH_MAX_QUALITY_RANK:
+                        item = classify_replacement(
+                            tr, None, fav_by_hash, already_best=True, fav_name=self.fav_pl.name
+                        )
                         _safe_emit(self._bridge.item_ready, item)
                         continue
 
                     try:
                         candidates, _total = self.api.search_songs(search_keyword, page=1, pagesize=30)
-                        best = find_higher_quality_replacement(tr, candidates)
-                        item = classify_replacement(tr, best, fav_by_hash, fav_name=self.fav_pl.name)
+                        best = find_higher_quality_replacement(
+                            tr, candidates, require_higher=not self._replace_failed_mode
+                        )
+                        item = classify_replacement(
+                            tr,
+                            best,
+                            fav_by_hash,
+                            fav_name=self.fav_pl.name,
+                            allow_missing_old=self._replace_failed_mode,
+                        )
                     except AuthExpiredError:
                         raise
                     except Exception as exc:
-                        item = classify_replacement(tr, None, fav_by_hash, error_msg=str(exc), fav_name=self.fav_pl.name)
+                        item = classify_replacement(
+                            tr,
+                            None,
+                            fav_by_hash,
+                            error_msg=str(exc),
+                            fav_name=self.fav_pl.name,
+                            allow_missing_old=self._replace_failed_mode,
+                        )
 
                     _safe_emit(self._bridge.item_ready, item)
 
@@ -745,12 +822,19 @@ class QualityReplaceDialog(QDialog):
         chosen = self._selected_replaceable_items()
         if not chosen or self._executing or self._scanning:
             return
+        confirm_msg = (
+            f"确定要替换所选的 {len(chosen)} 首下载失败歌曲吗？\n\n"
+            f"操作顺序：先将新版本加入「{self.fav_pl.name}」，确认成功后再将旧版本取消喜欢、"
+            f"移除对应失败任务，并将新版本加入下载队列。"
+            if self._replace_failed_mode
+            else f"确定要替换所选的 {len(chosen)} 首歌曲吗？\n\n"
+            f"操作顺序：先将高音质新版本添加到「{self.fav_pl.name}」，确认成功后再移除原低音质版本"
+            f"（新版本若已在喜欢中则直接移除旧版）。"
+        )
         reply = QMessageBox.question(
             self,
             "确认批量替换",
-            f"确定要替换所选的 {len(chosen)} 首歌曲吗？\n\n"
-            f"操作顺序：先将高音质新版本添加到「{self.fav_pl.name}」，确认成功后再移除原低音质版本"
-            f"（新版本若已在喜欢中则直接移除旧版）。",
+            confirm_msg,
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
@@ -765,6 +849,7 @@ class QualityReplaceDialog(QDialog):
         self.status_lbl.setText(f"正在替换 0/{len(chosen)}...")
 
         fav_tracks = list(self._fav_tracks) if self._fav_tracks is not None else []
+        allow_missing_old = self._replace_failed_mode
 
         def _work() -> None:
             try:
@@ -775,6 +860,7 @@ class QualityReplaceDialog(QDialog):
                     cur_fav,
                     chosen,
                     progress_cb=lambda c, t, m: _safe_emit(self._bridge.progress, c, t, m),
+                    allow_missing_old=allow_missing_old,
                 )
                 _safe_emit(self._bridge.exec_done, res)
             except Exception as exc:
@@ -796,10 +882,13 @@ class QualityReplaceDialog(QDialog):
         errs: List[str] = list(data["errors"])
         refreshed = bool(data["refreshed"])
         new_fav_tracks: List[Track] = list(data["fav_tracks"])
+        replaced_pairs: List[Tuple[Track, Track]] = list(data.get("replaced_pairs") or [])
         self._fav_tracks = new_fav_tracks
 
         if refreshed:
             self.replacement_completed.emit(new_fav_tracks)
+        if replaced_pairs:
+            self.replaced_pairs_ready.emit(replaced_pairs)
 
         parts = [f"成功替换 {replaced} 首（新增 {added} 首，移除旧版 {removed} 首）"]
         if skipped_missing:

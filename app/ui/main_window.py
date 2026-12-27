@@ -1216,6 +1216,17 @@ class MainWindow(QMainWindow):
         self.pause_btn.clicked.connect(self._toggle_pause)
         self.retry_btn = QPushButton("重试失败")
         self.retry_btn.clicked.connect(self.downloader.retry_failed)
+        self.replace_failed_btn = QPushButton("替换失败歌曲")
+        self.replace_failed_btn.setEnabled(False)
+        self.replace_failed_btn.setToolTip(
+            "搜索同名其他高音质版本，新版加入「我喜欢」并加入下载队列，旧版取消喜欢并从下载队列移除"
+        )
+        self.replace_failed_btn.clicked.connect(self._on_replace_failed_clicked)
+        self.unlike_failed_btn = QPushButton("取消喜欢失败")
+        self.unlike_failed_btn.setObjectName("dangerBtn")
+        self.unlike_failed_btn.setEnabled(False)
+        self.unlike_failed_btn.setToolTip("将下载队列中所有失败的歌曲从「我喜欢」中移除")
+        self.unlike_failed_btn.clicked.connect(self._on_unlike_failed_clicked)
         self.cancel_pending_btn = QPushButton("取消等待")
         self.cancel_pending_btn.clicked.connect(self.downloader.cancel_pending)
         self.clear_done_btn = QPushButton("清理已完成")
@@ -1227,6 +1238,8 @@ class MainWindow(QMainWindow):
         head.addStretch()
         head.addWidget(self.pause_btn)
         head.addWidget(self.retry_btn)
+        head.addWidget(self.replace_failed_btn)
+        head.addWidget(self.unlike_failed_btn)
         head.addWidget(self.cancel_pending_btn)
         head.addWidget(self.clear_done_btn)
         head.addWidget(open_dir_btn)
@@ -1805,6 +1818,11 @@ class MainWindow(QMainWindow):
                 getattr(self, "album_fav_del_btn", None),
                 "专辑曲目",
             )
+        if hasattr(self, "unlike_failed_btn"):
+            failed_cnt = self.downloader.stats()["failed"]
+            self.unlike_failed_btn.setEnabled(failed_cnt > 0 and not self._fav_op_busy)
+            if hasattr(self, "replace_failed_btn"):
+                self.replace_failed_btn.setEnabled(failed_cnt > 0 and not self._fav_op_busy)
 
     def _on_single_favorite_toggle(self, track_obj: object, add: bool) -> None:
         track: Track = track_obj  # type: ignore[assignment]
@@ -2352,6 +2370,10 @@ class MainWindow(QMainWindow):
         busy = st["pending"] + st["active"]
         self.nav_buttons[3].setText(f"下载队列 ({busy})" if busy > 0 else "下载队列")
         self.pause_btn.setText("继续队列" if self.downloader.is_paused else "暂停队列")
+        if hasattr(self, "replace_failed_btn"):
+            self.replace_failed_btn.setEnabled(st["failed"] > 0 and not self._fav_op_busy)
+        if hasattr(self, "unlike_failed_btn"):
+            self.unlike_failed_btn.setEnabled(st["failed"] > 0 and not self._fav_op_busy)
 
     def _toggle_pause(self) -> None:
         if self.downloader.is_paused:
@@ -2359,14 +2381,212 @@ class MainWindow(QMainWindow):
         else:
             self.downloader.pause()
 
-    def _clear_finished_tasks(self) -> None:
-        self.downloader.clear_finished()
+    def _rebuild_queue_table(self) -> None:
         self.queue_table.setRowCount(0)
         self._task_rows.clear()
         for t in self.downloader.tasks:
             self._on_task_added(t)
             self._on_task_updated(t)
         self._on_queue_changed()
+
+    def _clear_finished_tasks(self) -> None:
+        self.downloader.clear_finished()
+        self._rebuild_queue_table()
+
+    def _on_replace_failed_clicked(self) -> None:
+        if not self.store.config.is_logged_in:
+            self._open_qr_login()
+            return
+        if self._fav_op_busy:
+            return
+        fav_pl = self._get_favorite_playlist()
+        if fav_pl is None or not fav_pl.listid:
+            QMessageBox.warning(self, "未找到「我喜欢」歌单", "未能找到账号的「我喜欢」歌单，请先点击「刷新歌单」。")
+            return
+
+        failed_tasks = [t for t in self.downloader.tasks if t.status == "失败"]
+        if not failed_tasks:
+            return
+
+        failed_by_hash: Dict[str, List[DownloadTask]] = {}
+        target_tracks: List[Track] = []
+        for task in failed_tasks:
+            h = (task.track.hash or "").strip().lower()
+            if h:
+                failed_by_hash.setdefault(h, []).append(task)
+            target_tracks.append(task.track)
+
+        fav_cache_key = fav_pl.global_collection_id or fav_pl.listid
+        cached_fav = self._playlist_cache.get(fav_cache_key)
+        current_pl = self._current_playlist
+
+        dlg = QualityReplaceDialog(
+            api=self.api,
+            fav_pl=fav_pl,
+            target_tracks=target_tracks,
+            cached_fav_tracks=cached_fav,
+            log_callback=self._append_log,
+            parent=self,
+            replace_failed_mode=True,
+        )
+
+        def _on_replaced(new_fav_tracks_obj: object) -> None:
+            new_fav_tracks: List[Track] = list(new_fav_tracks_obj)  # type: ignore[arg-type]
+            self._playlist_cache[fav_cache_key] = new_fav_tracks
+            self._update_playlist_item_count(fav_pl, len(new_fav_tracks))
+            self._sync_favorite_hearts_from_tracks(new_fav_tracks)
+            if current_pl is not None and self._current_playlist is current_pl and self._is_same_playlist(current_pl, fav_pl):
+                self._refresh_fav_playlist_view(fav_pl, new_fav_tracks)
+            self.pl_hint_lbl.setText(f"已更新「{fav_pl.name}」（共 {len(new_fav_tracks)} 首）")
+
+        def _on_pairs_ready(pairs_obj: object) -> None:
+            pairs: List[Tuple[Track, Track]] = list(pairs_obj)  # type: ignore[arg-type]
+            if not pairs:
+                return
+            remove_ids: List[str] = []
+            enqueue_by_dir: Dict[str, List[Track]] = {}
+            seen_new: set[str] = set()
+            default_dir = self.store.config.download_dir
+            for old_tr, new_tr in pairs:
+                oh = (old_tr.hash or "").strip().lower()
+                matched_tasks = failed_by_hash.get(oh, [])
+                out_dir = matched_tasks[0].output_dir if matched_tasks else default_dir
+                for mt in matched_tasks:
+                    remove_ids.append(mt.task_id)
+                nh = (new_tr.hash or "").strip().lower()
+                if nh and nh not in seen_new:
+                    seen_new.add(nh)
+                    enqueue_by_dir.setdefault(out_dir, []).append(new_tr)
+
+            removed_cnt = self.downloader.remove_tasks(remove_ids)
+            self._rebuild_queue_table()
+
+            added_total = 0
+            for out_dir, tracks_batch in enqueue_by_dir.items():
+                added, _skipped_local, _skipped_dup = self.downloader.add_tracks(
+                    tracks_batch,
+                    quality=self.store.config.quality,
+                    output_dir=out_dir,
+                    subfolder_name="",
+                )
+                added_total += added
+            self._append_log(f"失败歌曲替换队列已更新：移除失败任务 {removed_cnt} 个，新增替换任务 {added_total} 个")
+
+        dlg.replacement_completed.connect(_on_replaced)
+        dlg.replaced_pairs_ready.connect(_on_pairs_ready)
+        dlg.exec()
+
+    def _on_unlike_failed_clicked(self) -> None:
+        if not self.store.config.is_logged_in:
+            self._open_qr_login()
+            return
+        if self._fav_op_busy:
+            return
+        fav_pl = self._get_favorite_playlist()
+        if fav_pl is None or not fav_pl.listid:
+            QMessageBox.warning(self, "未找到「我喜欢」歌单", "未能找到账号的「我喜欢」歌单，请先点击「刷新歌单」。")
+            return
+
+        failed_tasks = [t for t in self.downloader.tasks if t.status == "失败"]
+        if not failed_tasks:
+            return
+        targets = [t.track for t in failed_tasks]
+
+        reply = QMessageBox.question(
+            self,
+            "确认取消喜欢失败歌曲",
+            f"确定要将当前下载队列中的 {len(failed_tasks)} 首失败歌曲从「{fav_pl.name}」中移除吗？",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        self._fav_op_busy = True
+        self._update_pl_favorite_buttons()
+        self.pl_hint_lbl.setText("正在取消喜欢失败歌曲...")
+
+        fav_cache_key = fav_pl.global_collection_id or fav_pl.listid
+        cached_fav = self._playlist_cache.get(fav_cache_key)
+        current_pl = self._current_playlist
+
+        def _work() -> Dict[str, object]:
+            fav_tracks = list(cached_fav) if cached_fav is not None else self.api.get_playlist_tracks(fav_pl)
+            fileids, not_in_fav, missing_fid = plan_favorite_remove(targets, fav_tracks)
+            if not fileids:
+                return {
+                    "succeeded": 0,
+                    "skipped": not_in_fav,
+                    "missing_fileid": missing_fid,
+                    "errors": [],
+                    "fav_tracks": fav_tracks,
+                    "refreshed": False,
+                }
+            ok_cnt, errs = self.api.remove_tracks_from_playlist(fav_pl.listid, fileids)
+            if ok_cnt > 0 and not errs:
+                removed_fids = set(fileids)
+                refreshed_tracks = [t for t in fav_tracks if t.fileid not in removed_fids]
+            elif ok_cnt > 0:
+                refreshed_tracks = self.api.get_playlist_tracks(fav_pl, no_cache=True)
+            else:
+                refreshed_tracks = fav_tracks
+            return {
+                "succeeded": ok_cnt,
+                "skipped": not_in_fav,
+                "missing_fileid": missing_fid,
+                "errors": errs,
+                "fav_tracks": refreshed_tracks,
+                "refreshed": ok_cnt > 0,
+            }
+
+        def _on_done(res: object) -> None:
+            data = res  # type: ignore[assignment]
+            ok_cnt = int(data["succeeded"])
+            skipped = int(data["skipped"])
+            missing_fid = int(data["missing_fileid"])
+            errs: List[str] = list(data["errors"])
+            new_fav_tracks: List[Track] = list(data["fav_tracks"])
+            refreshed = bool(data["refreshed"])
+
+            self._playlist_cache[fav_cache_key] = new_fav_tracks
+            if refreshed:
+                self._update_playlist_item_count(fav_pl, len(new_fav_tracks))
+            self._sync_favorite_hearts_from_tracks(new_fav_tracks)
+
+            is_viewing_fav = (
+                current_pl is not None
+                and self._current_playlist is current_pl
+                and self._is_same_playlist(current_pl, fav_pl)
+            )
+            if refreshed and is_viewing_fav:
+                self._refresh_fav_playlist_view(fav_pl, new_fav_tracks)
+
+            parts = [f"已从「{fav_pl.name}」移除 {ok_cnt} 首失败歌曲"]
+            if skipped:
+                parts.append(f"不在喜欢中跳过 {skipped} 首")
+            if missing_fid:
+                parts.append(f"缺少 fileid 无法移除 {missing_fid} 首（请刷新歌单重试）")
+            if errs:
+                parts.append(f"部分失败：{errs[0]}")
+            summary = "，".join(parts)
+            self.pl_hint_lbl.setText(summary)
+            self._append_log(f"取消喜欢失败歌曲完成：{summary}")
+            if errs:
+                QMessageBox.warning(self, "取消喜欢失败歌曲部分失败", summary + "\n\n" + "\n".join(errs[:5]))
+            elif ok_cnt == 0 and missing_fid > 0:
+                QMessageBox.warning(self, "取消喜欢失败歌曲失败", summary)
+            else:
+                QMessageBox.information(self, "取消喜欢失败歌曲完成", summary)
+
+        def _on_err(err: str) -> None:
+            self.pl_hint_lbl.setText(f"取消喜欢失败歌曲出错：{err}")
+            self._append_log(f"取消喜欢失败歌曲出错: {err}")
+            QMessageBox.warning(self, "取消喜欢失败歌曲失败", str(err))
+
+        def _on_finish() -> None:
+            self._fav_op_busy = False
+            self._update_pl_favorite_buttons()
+
+        self._run_bg(_work, on_result=_on_done, on_error=_on_err, on_finished=_on_finish)
 
     def _on_queue_row_double_clicked(self, row: int, _col: int) -> None:
         it = self.queue_table.item(row, 0)

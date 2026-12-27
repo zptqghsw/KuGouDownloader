@@ -348,6 +348,20 @@ class KuGouApiClient:
                 bits.append("backup=1")
             has_url = bool(data.get("url") or (isinstance(d, dict) and (d.get("url") or d.get("play_url"))))
             bits.append(f"url={'有' if has_url else '空'}")
+            if not has_url:
+                diag_parts: List[str] = []
+                for dk in ("errcode", "fail_process", "priv_status", "msg", "info", "class", "free_part", "status_msg"):
+                    dv = data.get(dk)
+                    if dv not in (None, "", []):
+                        diag_parts.append(f"{dk}={str(dv)[:40]}")
+                if isinstance(data.get("trans_param"), dict):
+                    tp = data["trans_param"]
+                    for tk in ("pay_block_tpl", "musicpack_advance", "display", "classmap"):
+                        tv = tp.get(tk)
+                        if tv not in (None, "", {}):
+                            diag_parts.append(f"tp.{tk}={str(tv)[:30]}")
+                if diag_parts:
+                    bits.append(", ".join(diag_parts))
         return " | ".join(bits)
 
     def request(
@@ -619,7 +633,9 @@ class KuGouApiClient:
                 if vip_type is not None:
                     with self._cookie_lock:
                         self.store.config.cookies["vip_type"] = str(vip_type)
-                vip_token = vd.get("vip_token") or vd.get("busi_vip", [{}])[0].get("vip_token") if isinstance(vd.get("busi_vip"), list) and vd.get("busi_vip") else None
+                busi_vip = vd.get("busi_vip")
+                busi_token = busi_vip[0].get("vip_token") if isinstance(busi_vip, list) and busi_vip and isinstance(busi_vip[0], dict) else None
+                vip_token = vd.get("vip_token") or busi_token
                 if vip_token:
                     with self._cookie_lock:
                         self.store.config.cookies["vip_token"] = str(vip_token)

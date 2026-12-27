@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 from typing import Optional
 
 from PySide6.QtCore import QThreadPool, Signal
@@ -185,6 +186,10 @@ class SettingsPage(QWidget):
         self.logout_btn.clicked.connect(self._on_logout)
         btn_row.addWidget(self.save_btn)
         btn_row.addWidget(self.logout_btn)
+        self.save_status_lbl = QLabel("")
+        self.save_status_lbl.setStyleSheet("font-size: 12.5px; color: #059669; font-weight: 600;")
+        self.save_status_lbl.setVisible(False)
+        btn_row.addWidget(self.save_status_lbl)
         btn_row.addStretch()
         layout.addLayout(btn_row)
 
@@ -238,8 +243,10 @@ class SettingsPage(QWidget):
         cfg.save_lrc_file = self.save_lrc_chk.isChecked()
         self.store.save()
         self.settings_saved.emit()
-        self.api_status_lbl.setStyleSheet("font-size: 12px; color: #059669;")
-        self.api_status_lbl.setText("✓ 设置已保存并立即生效")
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self.save_status_lbl.setText(f"✓ 设置已保存并立即生效（{ts}）")
+        self.save_status_lbl.setVisible(True)
+        QMessageBox.information(self, "保存成功", "设置已保存并立即生效。")
 
     def _pick_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "选择音乐下载目录", self.dir_edit.text().strip())

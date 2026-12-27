@@ -251,6 +251,27 @@ class DownloadManager(QObject):
             self.queue_changed.emit()
         return removed
 
+    def remove_tasks(self, task_ids: List[str]) -> int:
+        """Remove specific non-active tasks (e.g. replaced failed tasks) from the queue."""
+        target_ids = set(task_ids)
+        if not target_ids:
+            return 0
+        removed = 0
+        with self._lock:
+            keep: List[DownloadTask] = []
+            for task in self._tasks:
+                if task.task_id in target_ids and task.status not in ("下载中", "写入标签"):
+                    self._task_map.pop(task.task_id, None)
+                    if task.task_id in self._pending_ids:
+                        self._pending_ids.remove(task.task_id)
+                    removed += 1
+                else:
+                    keep.append(task)
+            self._tasks = keep
+        if removed:
+            self.queue_changed.emit()
+        return removed
+
     def shutdown(self) -> None:
         self._cancelled = True
         self._paused.set()
@@ -326,18 +347,17 @@ class DownloadManager(QObject):
             idx += 1
 
     @staticmethod
-    def _next_lower_available(track: Optional[Track], quality: str) -> Optional[str]:
+    def _lower_available_qualities(track: Optional[Track], quality: str) -> List[str]:
         if quality not in QUALITY_FALLBACK_ORDER:
-            return None
+            return []
         start = QUALITY_FALLBACK_ORDER.index(quality) + 1
+        result: List[str] = []
         if track is not None and track.has_quality_metadata:
             for q in QUALITY_FALLBACK_ORDER[start:]:
                 if q == "128" or track.has_quality(q):
-                    return q
-            return None
-        if start < len(QUALITY_FALLBACK_ORDER):
-            return QUALITY_FALLBACK_ORDER[start]
-        return None
+                    result.append(q)
+            return result
+        return list(QUALITY_FALLBACK_ORDER[start:])
 
     def _quality_candidates(
         self,
@@ -349,29 +369,29 @@ class DownloadManager(QObject):
         if not auto_fallback:
             return [target]
         if target not in QUALITY_FALLBACK_ORDER:
-            return [target, "flac"]
+            return [target, "flac", "320", "128"]
 
         candidates: List[str] = [target]
         if track is not None and track.has_quality_metadata and target in VIPER_QUALITIES:
             has_viper_meta = any(track.has_quality(q) for q in VIPER_QUALITIES)
             max_q = track.max_quality
             if not has_viper_meta and max_q in ("high", "flac"):
-                # Endpoints omit viper_* metadata, so try lower viper tiers first then fall back to known max_q.
+                # Endpoints omit viper_* metadata, so try lower viper tiers first then all known lower tiers.
                 req_idx = QUALITY_FALLBACK_ORDER.index(target)
                 for q in QUALITY_FALLBACK_ORDER[req_idx + 1 :]:
-                    if q in VIPER_QUALITIES:
+                    if q in VIPER_QUALITIES and q not in candidates:
                         candidates.append(q)
                 if max_q not in candidates:
                     candidates.append(max_q)
-                nxt = self._next_lower_available(track, max_q)
-                if nxt and nxt not in candidates:
-                    candidates.append(nxt)
+                for q in self._lower_available_qualities(track, max_q):
+                    if q not in candidates:
+                        candidates.append(q)
                 return candidates
 
-        # Try target quality and the single next available lower tier.
-        nxt = self._next_lower_available(track, target)
-        if nxt and nxt not in candidates:
-            candidates.append(nxt)
+        # Try target quality first, then fall back through all lower available tiers to get the highest playable one.
+        for q in self._lower_available_qualities(track, target):
+            if q not in candidates:
+                candidates.append(q)
         return candidates
 
     def _run_task(self, task_id: str) -> None:
